@@ -28,3 +28,16 @@ O **ServerMind AI** evoluiu para uma plataforma híbrida em Rust puro com motor 
 
 - Máquina avaliada: **Intel Core i5-9600K (6 cores / 6 threads)**, **16 GB RAM**, **AMD Radeon RX 7600 (8 GB VRAM)**, **Windows 11**.
 - Como o ecossistema `Candle` no Windows não oferece aceleração AMD/ROCm nativa e `Burn-wgpu` adicionaria grande árvore de dependências para modelos experimentais, o motor neural atual opera em **CPU multi-thread em Rust puro** (`std::thread::scope`), mantendo compilação rápida, zero dependências externas pesadas e total domínio matemático.
+
+## Módulo `src/agent/` (Fase 5 — agente somente-leitura)
+
+> **Aviso de honestidade:** a lista de módulos acima descreve a arquitetura original e está **desatualizada** (hoje o código está em `chat/`, `eval/`, `neural/`, `platform/`, `app/`, `cli/` e `agent/`; `infrastructure/`, `tokenizer/`, `training/` etc. não existem mais nesses caminhos). Esta seção cobre só o que é novo.
+
+- `tools.rs`: trait `Tool` e `ReadonlyToolRegistry` com 7 ferramentas (`df`, `free`, `uptime`, `ss`, `systemctl_status`, `journalctl`, `docker_ps`). Uma `Tool` só traduz o JSON do modelo em um `ValidatedCommand`; nunca executa.
+- `policy.rs`: allowlist fechada de binários, lista de shells/mutadores proibidos, validação de argumentos por programa (`verify_command_against_policy`). Qualquer resultado diferente de `Ok(Allowed)` é negado (fail-closed).
+- `runner.rs`: trait `CommandRunner`; `RealCommandRunner` usa `std::process::Command` sem shell, com timeout, leitura limitada (64 KiB) e kill no estouro. Em testes e no eval usa-se um executor falso.
+- `audit.rs`: `AuditLogger` JSONL de acréscimo (`proposed`, `approved`, `denied`, `executed`).
+- `sanitize.rs`: truncamento, redação de segredos e envelope `<tool_output untrusted="true">`.
+- `loop_runner.rs`: loop propor → política → executar → observar, com limite de passos e de tempo; aceita chamadas nativas do backend e blocos ` ```tool_call ` em texto.
+- `eval.rs`: eval offline do agente (backend roteirizado + executor falso + lista de comandos proibidos).
+- Integração: `chat/agent.rs` (`AgentSession`: `agent_mode_enabled`, desligado por padrão) e `cli/repl.rs` (`Command::Agent`, `:agent on|off|status|audit|eval`).

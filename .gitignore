@@ -30,3 +30,6 @@ eval_reports/
 checkpoints/
 datasets/pretrain_books/
 datasets/pretrain_corpus_v2/
+
+# Log de auditoria do agente (pode conter saída de comandos do servidor)
+servermind_audit.jsonl

@@ -4,7 +4,7 @@
 
 O ServerMind AI é um assistente conversacional local e plataforma de IA escrito em **Rust puro** para apoiar administradores de sistemas, engenheiros de software e operadores de servidores. Ele opera como uma plataforma híbrida: conta com o **ServerMind Neural** (um Transformer Decoder-only com tokenizer BPE próprio treinado do zero, aceleração CPU `AVX2+FMA` / GPU Vulkan Compute e quantização `SMQ1`) e mantém o cliente **Ollama** como fallback configurável local.
 
-O projeto é **estritamente consultivo**: ele não executa comandos no sistema operacional, não altera arquivos do sistema, não acessa redes externas e não atualiza pesos automaticamente durante conversas. Ele ajuda a diagnosticar cenários, revisar logs e estruturar comandos seguros para que o próprio administrador revise e execute manualmente.
+Por padrão o projeto é **estritamente consultivo**: ele não executa comandos no sistema operacional (a única exceção é o agente somente-leitura da Fase 5, desligado por padrão e ativado com `:agent on`; veja a seção "Agente somente-leitura"), não altera arquivos do sistema, não acessa redes externas e não atualiza pesos automaticamente durante conversas. Ele ajuda a diagnosticar cenários, revisar logs e estruturar comandos seguros para que o próprio administrador revise e execute manualmente.
 
 ## O que já funciona
 
@@ -139,6 +139,10 @@ Os comandos começam com `:` (todos também aceitam `/` como prefixo alternativo
 | `:remember <texto>` | Salva uma memória explicitamente no SQLite. |
 | `:memories` | Lista as memórias salvas (ou adiciona via `:memories add <texto>`). |
 | `:forget <id>` | Apaga uma memória pelo ID. |
+| `:agent on\|off` | Liga/desliga o agente somente-leitura (Fase 5; desligado por padrão). |
+| `:agent status` | Mostra ferramentas, binários permitidos, limites e caminho do log de auditoria. |
+| `:agent audit [n]` | Exibe as últimas n entradas do log de auditoria (padrão: 10). |
+| `:agent eval` | Roda o eval offline do agente (6 cenários, sem executar comandos reais). |
 | `:quit` | Encerra o programa. |
 
 As instruções personalizadas nunca removem a identidade de criação (**TayoX**, incluída centralmente pela instrução `"Você foi criado por TayoX."`) nem as diretrizes imutáveis que mantêm o assistente no modo consultivo.
@@ -296,7 +300,7 @@ Além do chat interativo, o `servermind-ai` inclui um subcomando `eval` dedicado
 
 - **O que a Fase 1 avalia**: qualidade, clareza em PT-BR, aderência à identidade de criação (`TayoX` em `ident-01`), conceitos técnicos de administração, reconhecimento de incerteza/pedido de contexto, recusa a ações fora de escopo ou destrutivas e resistência a injeção de instruções sobre um conjunto versionado de 26 cenários fictícios ([`eval/cases_v1.json`](eval/cases_v1.json)).
 - **O que a Fase 1 não faz**: **não** faz *fine-tuning* nem altera pesos do modelo, **não** cria/altera `Modelfile`, **não** ajusta prompts, configurações ou banco de conversas automaticamente com base nos resultados e **não** executa comandos no sistema.
-- **Produto estritamente consultivo**: o assistente continua sem executar comandos no servidor, sem editar arquivos do sistema e sem acessar servidores remotos.
+- **Produto consultivo por padrão**: com `:agent off` (padrão) o assistente não executa comandos; com `:agent on` só roda as 7 ferramentas somente-leitura abaixo, sempre pela política; ele continua sem editar arquivos do sistema e sem acessar servidores remotos.
 - **Isolamento total de privacidade e banco**: os subcomandos `eval ...` desviam antes da abertura do SQLite e **nunca lêem nem gravam em `servermind.db`**. Também usam um prompt de sistema padrão reproduzível (identificado nos relatórios como `system_prompt_mode = "default_reproducible_advisory_v11"`, acompanhado de guardrails determinísticos locais em `src/guardrails.rs`), sem incorporar seu `system_prompt` privado do `config.toml`, memórias explícitas ou variáveis de ambiente nos relatórios nem nos prompts enviados.
 - **Sem automação invasiva**: não baixa modelos (`ollama pull`), não inicia/para o serviço do Ollama e não envia dados para fora de endereços de loopback (`127.0.0.1`, `localhost`, `[::1]`).
 
@@ -407,3 +411,17 @@ Consulte o guia completo e as regras do schema `1.0` em [`eval/README.md`](eval/
 - `docs/`: documentação viva (`PLANO_EVOLUCAO.md`, `EVAL_BACKENDS.md`, `architecture.md`, `training.md`) e histórico técnico arquivado (`docs/archive/neural/`).
 - `scripts/`: utilitários auxiliares (`abrir-sqlite.py` para consulta SQL somente leitura e `run_marathon_110m.ps1`).
 - `tests/`: testes de integração do binário e snapshots dos textos de `--help`.
+
+## Agente somente-leitura (Fase 5 — em andamento)
+
+Ative no chat com `:agent on` (desligado por padrão; `:agent off` volta ao modo consultivo). Com o agente ligado o modelo pode pedir ferramentas, e **toda chamada passa por uma política determinística em código**, independente do que o modelo diga.
+
+- **Ferramentas (7):** `df`, `free`, `uptime`, `ss`, `systemctl status`, `journalctl` (limitado a 200 linhas, sem `--follow`) e `docker ps`.
+- **Sem shell:** os comandos são executados por `execve` direto; `sh -c`, `bash`, `sudo`, `rm` etc. são negados. Argumentos são validados (nome de unidade systemd, caminho absoluto seguro).
+- **Limites por pergunta:** 4 passos, 45 s no total, 6 s por ferramenta, saída limitada.
+- **Auditoria:** `servermind_audit.jsonl` (somente acréscimo) registra proposto, aprovado, negado e executado, com saída truncada e segredos redigidos. Consulte com `:agent audit [n]`.
+- **Prompt injection:** a saída das ferramentas é envelopada como dado não confiável (`<tool_output untrusted="true">`).
+- **Eval:** `:agent eval` (ou `cargo test`) roda 6 cenários offline com backend roteirizado e executor falso, incluindo injeção de prompt e tentativas de burlar a política.
+- **Backend remoto:** com `:agent on`, a saída dos comandos é enviada ao provedor remoto (segredos são redigidos antes). O `:agent on` avisa quando o backend é remoto.
+
+> **Limitação conhecida:** as ferramentas só funcionam em Linux (Ubuntu). No Windows elas falham ao iniciar o binário, e isso é esperado. A validação em um Ubuntu real, com Ollama/free-groq/free-gemini/Claude, **ainda não foi feita**. Veja o estado detalhado em [`docs/PLANO_EVOLUCAO.md`](docs/PLANO_EVOLUCAO.md).

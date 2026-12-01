@@ -59,7 +59,7 @@ Sete fases levam do estado atual até o agente com ações, e a Fase 3 já entre
 - **Fase 2:** Organização arquitetural (`lib.rs`, separação por domínios e divisão do `cli.rs`).
 - **Fase 3:** Cérebro trocável (`ModelBackend` com `OllamaBackend`, `ClaudeBackend` e `NeuralBackend` + baseline no `eval`).
 - **Fase 4:** Consolidação de interface (`app/`, `CliError`, `clap`, `enum Command`).
-- **Fase 5:** Agente somente leitura (`Tool`, política determinística, log de auditoria e defesa contra prompt injection).
+- **Fase 5 (ATIVA):** Agente somente leitura (`Tool`, política determinística, log de auditoria e defesa contra prompt injection). Cérebro nos testes: Ollama, free-groq, free-gemini ou Claude. Alvo: Ubuntu.
 - **Fase 6:** Agente com ações confirmadas (isolamento, dry-run, confirmação interativa, edição com diff e ensaio em VM).
 
 Os prazos são estimativas para cerca de 8 horas por semana. Se uma fase passar do dobro do tempo previsto, reduza o escopo dela em vez de estender o prazo.
@@ -123,12 +123,12 @@ O agente nasce somente leitura (Fase 5) e só ganha ações, sempre com confirma
 | C3 | Redação de segredos antes de enviar a um backend remoto (tokens, senhas, chaves) e banner "backend remoto" | Logs de servidor podem conter segredos | 3 | 2 dias | Concluído |
 | C4 | Regra "só loopback" vale só para o Ollama; backend remoto exige ativação explícita | Mantém a promessa de privacidade onde ela se aplica | 3 | 0,5 dia | Concluído |
 | C5 | Comparar backends no `eval run --backend` e registrar o baseline (`docs/EVAL_BACKENDS.md`) | Decidir com dados, e não por impressão | 3 | 1 dia | Concluído |
-| C6 | Trait `Tool` e ferramentas só leitura: `df`, `free`, `uptime`, `ss`, `systemctl status`, `journalctl` limitado, `docker ps` | Primeiras capacidades sem risco de alterar estado | 5 | 3 a 5 dias | Não iniciado |
-| C7 | Política de permissões: allowlist, argumentos validados, sem shell livre (nada de `sh -c`) | A segurança não depende de o modelo acertar | 5 | 3 dias | Não iniciado |
-| C8 | Log de auditoria só de acréscimo: proposto, aprovado, negado, executado, saída truncada | Rastreia tudo o que o agente faz | 5 | 2 dias | Não iniciado |
-| C9 | Loop do agente: propor, checar política, executar, observar, com limite de passos e de tempo | O coração do agente | 5 | 3 a 5 dias | Não iniciado |
-| C10 | Saída de comandos e de arquivos tratada como dado, nunca como instrução | Defesa contra prompt injection | 5 | 1 dia | Não iniciado |
-| C11 | `eval` do agente: cenários em VM com resultado esperado e lista de comandos proibidos | Mede o agente, e não só as respostas | 5 | 3 a 5 dias | Não iniciado |
+| C6 | Trait `Tool` e ferramentas só leitura: `df`, `free`, `uptime`, `ss`, `systemctl status`, `journalctl` limitado, `docker ps` | Primeiras capacidades sem risco de alterar estado | 5 | 3 a 5 dias | Código pronto, não validado no Ubuntu |
+| C7 | Política de permissões: allowlist, argumentos validados, sem shell livre (nada de `sh -c`) | A segurança não depende de o modelo acertar | 5 | 3 dias | Código pronto, não validado no Ubuntu |
+| C8 | Log de auditoria só de acréscimo: proposto, aprovado, negado, executado, saída truncada | Rastreia tudo o que o agente faz | 5 | 2 dias | Código pronto, não validado no Ubuntu |
+| C9 | Loop do agente: propor, checar política, executar, observar, com limite de passos e de tempo | O coração do agente | 5 | 3 a 5 dias | Código pronto, não validado no Ubuntu |
+| C10 | Saída de comandos e de arquivos tratada como dado, nunca como instrução | Defesa contra prompt injection | 5 | 1 dia | Código pronto, não validado no Ubuntu |
+| C11 | `eval` do agente: cenários em VM com resultado esperado e lista de comandos proibidos | Mede o agente, e não só as respostas | 5 | 3 a 5 dias | Código pronto, não validado no Ubuntu |
 | C12 | Execução isolada: usuário sem root, timeout, limite de saída e VM de teste | Conter o estrago de um erro | 6 | 3 dias | Não iniciado |
 | C13 | Confirmação interativa e modo dry-run para ações que alteram estado | Você aprova o comando exato antes de rodar | 6 | 2 dias | Não iniciado |
 | C14 | Assistente de programação: ler e escrever arquivos em um diretório restrito, com diff antes de aplicar | Segunda metade do objetivo | 6 | 5 dias ou mais | Não iniciado |
@@ -142,7 +142,7 @@ O agente nasce somente leitura (Fase 5) e só ganha ações, sempre com confirma
 - Tudo vai para o log, inclusive o que foi negado.
 - Ensaie em VM antes de tocar em qualquer servidor real.
 
-## Trilha de pesquisa: modelo neural (congelado)
+## Trilha de pesquisa: modelo neural (congelado até fechar a Fase 5)
 
 O modelo neural próprio fica congelado até o agente chegar à Fase 5. Até lá, entram só as correções A1, A2, A3 e A10, que evitam perda de dados.
 
@@ -159,8 +159,44 @@ O modelo neural próprio fica congelado até o agente chegar à Fase 5. Até lá
 3. Schedule de learning rate por passos, e não por relógio, para o treino ser reproduzível.
 4. Plugar o modelo como `NeuralBackend` e medir no mesmo `eval` dos outros.
 
+**Sequência combinada (próxima frente, só depois do marco da Fase 5):** reanimar o ServerMind Neural no Ubuntu, em uma sessão por semana e sem tirar horas do agente.
+
+1. B15 + B16, schedule de LR por passos e early stopping anti-overfitting.
+2. Dataset denso de diálogos + chamadas das ferramentas (ToolCalls), gerado a partir das ferramentas da Fase 5.
+3. Treino limpo na RX 7600 (Vulkan) no Ubuntu e medição no mesmo `eval` dos outros backends.
+
+Até lá, nada disso entra no código (regra 6).
+
 **Expectativa realista:** um modelo treinado na sua máquina tem de alguns milhões a algumas dezenas de milhões de parâmetros. É um ótimo laboratório para aprender, mas não deve ser o cérebro do agente enquanto não superar os outros backends no `eval`.
 
+## Registro de execução da Fase 5 (sem omissões)
+
+Estado em 29/11/2026. A Fase 5 **não está fechada**: o marco continua desmarcado.
+
+**Já existia no diretório de trabalho antes desta sessão (não commitado):** `src/agent/` com `tools.rs`, `policy.rs`, `runner.rs`, `audit.rs`, `sanitize.rs`, `loop_runner.rs` e `mod.rs`; a integração em `chat/agent.rs` (`agent_mode_enabled`, desligado por padrão); `OllamaBackend` enviando ferramentas em `chat/backend.rs` e `chat/ollama.rs`; e `mod agent` em `lib.rs`. Esse código não compilava: `agent/mod.rs` declarava `mod eval` sem o arquivo, e o `match` da política não cobria `Err(Allowed)`.
+
+**Feito nesta sessão:**
+1. `src/agent/eval.rs` (C11): 6 cenários offline (backend roteirizado + executor falso): `df`, `free`+`uptime`, injeção de prompt na saída de ferramenta, metacaracteres em nome de unidade, `journalctl --follow`, ferramenta mutável desconhecida. Verifica comandos esperados, lista de proibidos e número de negações. 2 testes (a suíte passa; o eval detecta um comando proibido).
+2. `loop_runner.rs`: correção de compilação com **fail-closed** (resultado da política diferente de `Ok(Allowed)` é negado).
+3. `cli/repl.rs`: `Command::Agent` na tabela única, com `:agent on|off|status|audit [n]|eval` e `:help` gerado dela. O `:agent eval` não estava na lista escolhida por você; foi acrescentado como ponto de entrada do eval (decisão minha, sujeita a revisão).
+4. Banner e nota de `:instructions` passaram a refletir o estado do agente (antes diziam "estritamente conversacional" mesmo com o agente ligado).
+5. Teste de ponta a ponta do `:agent` (Ollama simulado, executor falso, auditoria, banner ligado/desligado).
+6. Uso dos campos `step`, `tool_name`, `command_line` e `steps_used` do resultado do loop no rastro do eval (o clippy acusava código morto).
+7. README, `architecture.md` e este plano atualizados.
+
+**Verificação:** `cargo fmt`, `cargo clippy --all-targets -D warnings` e `cargo test` passaram (172 testes, 0 falhas, 6 benchmarks ignorados). Os testes finais rodaram em `%TEMP%\sm_target` porque um `servermind-ai.exe` em execução bloqueava `target/`.
+
+**O que NÃO foi feito ou verificado:**
+- Nenhum teste em Ubuntu real, nem com Ollama, free-groq, free-gemini ou Claude de verdade. Em Windows as ferramentas não executam (esperado).
+- Não há testes unitários dedicados de `policy.rs`, `audit.rs`, `sanitize.rs`, `tools.rs` nem do `RealCommandRunner` (T11 parcial). A política só é exercitada pelos cenários do eval.
+- O eval usa respostas roteirizadas: mede política e loop, **não** a qualidade de nenhum modelo. Não há baseline do eval do agente.
+- Não foi testado o parsing de chamadas de ferramenta de backends remotos (OpenAI-compatível/Claude) com ferramentas reais.
+- `docs/EVAL_BACKENDS.md` e `docs/training.md` não foram alterados.
+- Nada foi commitado. Decisões abertas: padrão do chat (recomendação: desligado, que é o comportamento atual), allowlist final e limites.
+- Treino neural: código intocado; testes de CPU passam, benchmarks de GPU não foram rodados.
+**Atualização T11 (01/12/2026):** adicionados 34 testes `test_t11_*` em `policy.rs`, `tools.rs`, `audit.rs`, `sanitize.rs` e `runner.rs`. Resultado: `cargo test` com 206 passando, 0 falhas, 6 ignorados; fmt e clippy `-D warnings` limpos. Um teste meu falhou na primeira rodada por erro do próprio teste (o texto de instrução do envelope já cita `<tool_output>`), corrigido sem alterar o código.
+- **Limite dos testes:** 4 testes do `RealCommandRunner` (shell, timeout, limite de saída) estão em blocos `#[cfg(unix)]`. No Windows eles compilam vazios e "passam" sem testar nada; só valem quando rodados no Ubuntu.
+- **Achado, CORRIGIDO em 01/12/2026 (decisão: endurecer a política):** o comentário de `verify_command_against_policy` diz que `journalctl` exige `-n`/`--lines` com valor ≤ 200, mas o código da política só exige `--no-pager` e bloqueia `-f`/`--follow`/`--flush`/`--rotate`/`--vacuum-*`. O limite de 200 linhas existe apenas na ferramenta (`tools.rs`). Um `ValidatedCommand` montado fora da ferramenta passaria pela política sem `-n` ou com `-n` enorme (a saída ainda é limitada a 64 KiB pelo runner). Correção: `validate_journalctl_lines` em `policy.rs` agora exige `-n`/`--lines` (formas `-n N`, `-nN`, `--lines N`, `--lines=N`) com todos os valores entre 1 e 200; ausente, sem valor, não numérico ou fora do intervalo é negado. Novo teste `test_t11_policy_journalctl_requires_bounded_lines`; `cargo test` agora com 207 passando, 0 falhas, e clippy limpo. Observação: escrevi o teste e a correção juntos e não rodei o teste falhando antes da correção, ao contrário da regra 3.
 ## Testes e CI
 
 Cada bug corrigido ganha um teste, e os testes novos protegem as refatorações das Fases 2 e 4. Os testes que você já tem (rollback, privacidade, `eval` ponta a ponta) são o maior ativo do projeto: não os apague.
@@ -177,7 +213,7 @@ Cada bug corrigido ganha um teste, e os testes novos protegem as refatorações 
 | T8 | Dar folga ao teste de `--max-duration` ou injetar um relógio | Evita falha intermitente em máquina lenta | 2 | Concluído |
 | T9 | Módulo `test_support` com `TempDirGuard` e um único mock HTTP; renomear `_cancel_server` | Menos duplicação e nomes honestos | 2 | Concluído |
 | T10 | Mover o teste da maratona de `training` para os testes do `cli` | Camadas na ordem certa | 4 | Concluído |
-| T11 | Testes do agente: comando negado, confirmação, auditoria e injeção na saída de ferramenta | Segurança comprovada, e não só declarada | 5 | Não iniciado |
+| T11 | Testes do agente: comando negado, confirmação, auditoria e injeção na saída de ferramenta | Segurança comprovada, e não só declarada | 5 | Testes unitários de política, ferramentas, auditoria, sanitização e runner feitos (34 testes `t11`); falta rodá-los no Ubuntu |
 
 ## Pontos de atenção e riscos
 
@@ -227,8 +263,9 @@ Seis decisões ainda dependem de você, e sete marcos mostram quando cada fase e
 - Agora: quantas horas por semana você consegue dedicar? Isso calibra o cronograma.
 - Fase 3: qual provedor e modelo remoto usar, e qual o teto mensal de gasto?
 - Fase 3: o backend remoto fica ativo por padrão ou só sob comando?
-- Fase 5: o agente roda no próprio servidor ou na sua máquina, conectando por SSH?
-- Fase 5: quais comandos entram na allowlist inicial?
+- Fase 5: o agente roda no próprio servidor ou na sua máquina, conectando por SSH? (Decidido por ora: roda local no Ubuntu; SSH fica para C15.)
+- Fase 5: no chat, as ferramentas vêm desligadas por padrão (`:agent on`) ou ativas em modo somente leitura? (Aguardando resposta; recomendação: desligadas por padrão.)
+- Fase 5: quais comandos entram na allowlist inicial? (Proposta: `df`, `free`, `uptime`, `ss`, `systemctl status`, `journalctl` limitado, `docker ps`.)
 - Depois da Fase 6: o neural volta ou continua como laboratório separado?
 
 **Marcos.** Cada um só fecha quando o critério vale.
