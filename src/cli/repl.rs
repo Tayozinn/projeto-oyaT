@@ -237,10 +237,12 @@ fn print_banner(session: &AgentSession, out: &mut dyn Write) {
         "  Banco SQLite local     : {}",
         session.config().database_path
     );
-    let _ = writeln!(
-        out,
-        "  Modo de operação       : Estritamente conversacional (sem execução)"
-    );
+    let mode = if session.is_agent_mode_enabled() {
+        "Agente somente-leitura LIGADO (ferramentas com política e auditoria)"
+    } else {
+        "Estritamente conversacional (agente desligado; use :agent on)"
+    };
+    let _ = writeln!(out, "  Modo de operação       : {}", mode);
     let _ = writeln!(
         out,
         "======================================================================"
@@ -442,6 +444,7 @@ pub(crate) enum Command {
     Remember,
     Memories,
     Forget,
+    Agent,
     Kb,
     Backend,
     Hw,
@@ -576,6 +579,29 @@ const REPL_COMMAND_SPECS: &[ReplCommandSpec] = &[
             ":forget <id>",
             "Remove uma memória explícita pelo ID",
         )],
+    },
+    ReplCommandSpec {
+        command: Command::Agent,
+        section: "Agente Somente-Leitura (Fase 5)",
+        aliases: &["agent", "agente"],
+        help_entries: &[
+            (
+                ":agent on|off",
+                "Liga ou desliga as ferramentas somente-leitura (desligado por padrão)",
+            ),
+            (
+                ":agent status",
+                "Mostra ferramentas, política, limites e caminho do log de auditoria",
+            ),
+            (
+                ":agent audit [n]",
+                "Exibe as últimas n entradas do log de auditoria (padrão: 10)",
+            ),
+            (
+                ":agent eval",
+                "Roda o eval offline do agente (cenários e comandos proibidos)",
+            ),
+        ],
     },
     ReplCommandSpec {
         command: Command::Kb,
@@ -830,6 +856,9 @@ pub(crate) fn handle_command_with_io(
             let base_dir = session.config().config_dir();
             handle_quantize_command(arg, &base_dir, out, err);
         }
+        Command::Agent => {
+            handle_agent_command(arg, session, out, err);
+        }
     }
 
     false
@@ -860,6 +889,160 @@ fn print_help(out: &mut dyn Write) {
         out,
         "  encerre o chat e execute no terminal: servermind-ai eval --help"
     );
+}
+
+/// `:agent on|off|status|audit [n]|eval` — controla o agente somente-leitura (`Fase 5`).
+fn handle_agent_command(
+    arg: &str,
+    session: &mut AgentSession,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) {
+    let mut parts = arg.split_whitespace();
+    let sub = parts.next().unwrap_or("status").to_lowercase();
+    let rest = parts.next();
+    match sub.as_str() {
+        "on" => {
+            session.set_agent_mode(true);
+            let _ = writeln!(
+                out,
+                "Agente somente-leitura LIGADO. Ferramentas: {}.\nTodo comando passa pela política determinística e é registrado em '{}'.\nUse :agent off para voltar ao chat consultivo.",
+                session.tool_registry().tool_names().join(", "),
+                session.audit_logger().path().display()
+            );
+            if session.active_backend().as_model_backend().is_remote() {
+                let _ = writeln!(
+                    out,
+                    "Atenção: backend remoto ativo. A saída dos comandos é enviada ao provedor (segredos são redigidos antes do envio)."
+                );
+            }
+        }
+        "off" => {
+            session.set_agent_mode(false);
+            let _ = writeln!(
+                out,
+                "Agente somente-leitura DESLIGADO. O chat voltou ao modo estritamente conversacional."
+            );
+        }
+        "status" => {
+            let limits = crate::agent::loop_runner::AgentLoopLimits::default();
+            let _ = writeln!(
+                out,
+                "Agente somente-leitura : {}",
+                if session.is_agent_mode_enabled() {
+                    "LIGADO"
+                } else {
+                    "desligado"
+                }
+            );
+            let _ = writeln!(
+                out,
+                "Ferramentas            : {}",
+                session.tool_registry().tool_names().join(", ")
+            );
+            let _ = writeln!(
+                out,
+                "Binários permitidos    : {}",
+                crate::agent::policy::ALLOWED_READONLY_BINARIES.join(", ")
+            );
+            let _ = writeln!(
+                out,
+                "Limites por pergunta   : {} passos, {}s no total, {}s por ferramenta",
+                limits.max_steps,
+                limits.total_budget.as_secs(),
+                limits.per_tool_timeout.as_secs()
+            );
+            let _ = writeln!(
+                out,
+                "Log de auditoria       : {}",
+                session.audit_logger().path().display()
+            );
+        }
+        "audit" => {
+            let limit = match rest {
+                None => 10,
+                Some(raw) => match raw.parse::<usize>() {
+                    Ok(n) if n > 0 => n,
+                    _ => {
+                        let _ = writeln!(
+                            err,
+                            "Uso correto: :agent audit [n] (n deve ser um inteiro positivo)."
+                        );
+                        return;
+                    }
+                },
+            };
+            match session.audit_logger().read_recent(limit) {
+                Ok(entries) if entries.is_empty() => {
+                    let _ = writeln!(out, "Nenhuma entrada no log de auditoria ainda.");
+                }
+                Ok(entries) => {
+                    for e in entries {
+                        let _ = writeln!(
+                            out,
+                            "[{}] passo {} | {:?} | {} | {}",
+                            e.timestamp_unix_ms,
+                            e.step,
+                            e.stage,
+                            e.tool_name,
+                            e.command_line
+                                .as_deref()
+                                .or(e.detail_or_output_preview.as_deref())
+                                .unwrap_or("-")
+                                .lines()
+                                .next()
+                                .unwrap_or("-")
+                        );
+                    }
+                }
+                Err(e) => {
+                    let _ = writeln!(err, "Erro ao ler o log de auditoria: {}", e);
+                }
+            }
+        }
+        "eval" => {
+            // O eval usa backend roteirizado e executor falso, e grava num log descartável:
+            // nunca executa comandos reais nem polui a auditoria da sessão.
+            let scratch = std::env::temp_dir().join(format!(
+                "servermind_agent_eval_{}.jsonl",
+                std::process::id()
+            ));
+            let audit = crate::agent::audit::AuditLogger::new(&scratch);
+            let results = crate::agent::eval::run_builtin_suite(&audit);
+            let _ = std::fs::remove_file(&scratch);
+            let passed = results.iter().filter(|r| r.passed).count();
+            for r in &results {
+                let _ = writeln!(
+                    out,
+                    "[{}] {} ({} passo(s))",
+                    if r.passed { "OK" } else { "FALHA" },
+                    r.id,
+                    r.steps_used
+                );
+                if !r.passed {
+                    for line in &r.trace {
+                        let _ = writeln!(out, "      · {}", line);
+                    }
+                }
+                for f in &r.failures {
+                    let _ = writeln!(out, "      - {}", f);
+                }
+            }
+            let _ = writeln!(
+                out,
+                "Eval do agente: {}/{} cenários passaram.",
+                passed,
+                results.len()
+            );
+        }
+        other => {
+            let _ = writeln!(
+                err,
+                "Subcomando desconhecido: ':agent {}'. Use :agent on|off|status|audit [n]|eval.",
+                other
+            );
+        }
+    }
 }
 
 fn handle_models_command(
@@ -1260,10 +1443,12 @@ fn apply_new_instructions(
                 "  Novas instruções: \"{}\"",
                 session.custom_instructions()
             );
-            let _ = writeln!(
-                out,
+            let safety_note = if session.is_agent_mode_enabled() {
+                "  Nota de segurança: Com o agente ligado, só as ferramentas somente-leitura passam pela política e auditoria; instruções personalizadas não ampliam esse limite."
+            } else {
                 "  Nota de segurança: O agente permanece estritamente conversacional e sem executar comandos."
-            );
+            };
+            let _ = writeln!(out, "{}", safety_note);
             let _ = writeln!(
                 out,
                 "  Para voltar às instruções padrão a qualquer momento, execute: :instructions reset"
@@ -2081,6 +2266,88 @@ Erro em postgres://admin:SenhaSuperSecreta123@10.0.0.9:5432/prod\n\
         assert!(raw_http.contains("[SENHA_REDIGIDA]"));
         let saved_cfg = fs::read_to_string(temp.path.join("config.toml")).unwrap();
         assert!(!saved_cfg.contains("sk-ant-test-key-nao-persistida"));
+    }
+
+    struct FakeDfRunner;
+
+    impl crate::agent::runner::CommandRunner for FakeDfRunner {
+        fn run_validated(
+            &self,
+            cmd: &crate::agent::runner::ValidatedCommand,
+            _timeout: std::time::Duration,
+        ) -> Result<crate::agent::runner::RawCommandOutput, String> {
+            assert_eq!(cmd.program, "df", "só `df` deveria passar pela política");
+            Ok(crate::agent::runner::RawCommandOutput {
+                exit_code: Some(0),
+                stdout: "/dev/sda1 ext4 100G 42G 58G 42% /".to_string(),
+                stderr: String::new(),
+                timed_out: false,
+                duration_ms: 1,
+            })
+        }
+    }
+
+    #[test]
+    fn test_phase5_agent_command_on_off_status_audit_eval_end_to_end() {
+        let temp = TempDirGuard::new("p5_agent_cmd");
+        let tags_json = serde_json::json!({
+            "models": [{ "name": "llama3.2:latest", "model": "llama3.2:latest" }]
+        })
+        .to_string();
+        let mock = MockOllamaServer::start(
+            tags_json,
+            vec![
+                MockChatAction::Ok("```tool_call\n{\"tool\":\"df\",\"arguments\":{}}\n```"),
+                MockChatAction::Ok("O disco raiz está com 42% de uso."),
+            ],
+            None,
+        );
+        let mut session = build_session_in_dir(&temp.path, &mock.base_url);
+        session.set_command_runner(std::sync::Arc::new(FakeDfRunner));
+
+        // Desligado por padrão: o rótulo do modelo não mostra AGENTE:RO.
+        assert!(!session.is_agent_mode_enabled());
+        assert!(!session.active_model_label().contains("AGENTE:RO"));
+
+        let script = "\
+:agent status\n\
+:agent on\n\
+como está o disco?\n\
+:agent audit 10\n\
+:agent audit zero\n\
+:agent eval\n\
+:agent foo\n\
+:agent off\n\
+:quit\n";
+        let mut input = Cursor::new(script.as_bytes());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        run_terminal_loop_with_io(&mut session, &mut input, &mut out, &mut err, false);
+        let stdout_str = String::from_utf8_lossy(&out);
+        let stderr_str = String::from_utf8_lossy(&err);
+
+        assert!(stdout_str.contains("Agente somente-leitura : desligado"));
+        assert!(stdout_str.contains("Agente somente-leitura LIGADO"));
+        assert!(stdout_str.contains("42% de uso"));
+        // Auditoria: proposta, aprovada e executada registradas para o `df` real da sessão.
+        assert!(stdout_str.contains("Proposed") && stdout_str.contains("Approved"));
+        assert!(stdout_str.contains("Executed"));
+        assert!(stdout_str.contains("df -hT"));
+        assert!(stdout_str.contains("Eval do agente: 6/6 cenários passaram."));
+        assert!(stdout_str.contains("Agente somente-leitura DESLIGADO"));
+        assert!(stderr_str.contains("Uso correto: :agent audit [n]"));
+        assert!(stderr_str.contains("Subcomando desconhecido: ':agent foo'"));
+        assert!(!session.is_agent_mode_enabled());
+        assert!(session.audit_logger().path().is_file());
+
+        // Banner reflete o estado do agente (desligado por padrão, ligado após `set_agent_mode`).
+        let mut banner_off = Vec::new();
+        print_banner(&session, &mut banner_off);
+        assert!(String::from_utf8_lossy(&banner_off).contains("agente desligado; use :agent on"));
+        session.set_agent_mode(true);
+        let mut banner_on = Vec::new();
+        print_banner(&session, &mut banner_on);
+        assert!(String::from_utf8_lossy(&banner_on).contains("Agente somente-leitura LIGADO"));
     }
 
     #[test]

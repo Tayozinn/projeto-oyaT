@@ -328,6 +328,21 @@ impl ModelBackend for OllamaBackend {
         req: BackendRequest<'_>,
         on_chunk: Option<&mut dyn FnMut(&str)>,
     ) -> Result<BackendResponse, String> {
+        if !req.tools.is_empty() {
+            let resp = self.client.send_chat_with_tools(
+                req.model,
+                req.messages,
+                req.tools,
+                req.timeout_override,
+            )?;
+            if let BackendResponse::Text(ref t) = resp {
+                if let Some(cb) = on_chunk {
+                    cb(t);
+                }
+            }
+            return Ok(resp);
+        }
+
         if let Some(cb) = on_chunk {
             let text = self
                 .client

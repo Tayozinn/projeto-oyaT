@@ -1,3 +1,7 @@
+use crate::agent::audit::AuditLogger;
+use crate::agent::loop_runner::{run_readonly_agent_turn, AgentLoopLimits};
+use crate::agent::runner::{CommandRunner, RealCommandRunner};
+use crate::agent::tools::ReadonlyToolRegistry;
 use crate::chat::backend::{
     ActiveBackend, BackendRequest, ClaudeBackend, ModelBackend, NeuralBackend, OllamaBackend,
     OpenAiCompatBackend, OpenAiProviderPreset, RemoteLimits,
@@ -6,6 +10,7 @@ use crate::chat::config::{AppConfig, DEFAULT_CUSTOM_INSTRUCTIONS};
 use crate::chat::models::{Conversation, MemoryEntry, Message, OllamaHealth, Role};
 use crate::chat::ollama::OllamaClient;
 use crate::chat::storage::Storage;
+use std::sync::Arc;
 
 pub const SETTING_ACTIVE_MODEL: &str = "active_model";
 pub const SETTING_CUSTOM_INSTRUCTIONS: &str = "custom_instructions";
@@ -19,6 +24,10 @@ pub struct AgentSession {
     ollama: OllamaClient,
     backend: ActiveBackend,
     remote_model_override: Option<String>,
+    agent_mode_enabled: bool,
+    tool_registry: ReadonlyToolRegistry,
+    command_runner: Arc<dyn CommandRunner>,
+    audit_logger: AuditLogger,
     current_conversation: Conversation,
     context_messages: Vec<Message>,
 }
@@ -57,6 +66,7 @@ impl AgentSession {
 
         let system_msg = Message::new(Role::System, system_prompt);
         let default_backend = ActiveBackend::Ollama(OllamaBackend::new(ollama.clone()));
+        let audit_logger = AuditLogger::from_config_dir(&config.config_dir());
 
         Ok(Self {
             config,
@@ -64,9 +74,34 @@ impl AgentSession {
             ollama,
             backend: default_backend,
             remote_model_override: None,
+            agent_mode_enabled: false,
+            tool_registry: ReadonlyToolRegistry::new(),
+            command_runner: Arc::new(RealCommandRunner),
+            audit_logger,
             current_conversation,
             context_messages: vec![system_msg],
         })
+    }
+
+    pub fn is_agent_mode_enabled(&self) -> bool {
+        self.agent_mode_enabled
+    }
+
+    pub fn set_agent_mode(&mut self, enabled: bool) {
+        self.agent_mode_enabled = enabled;
+    }
+
+    pub fn tool_registry(&self) -> &ReadonlyToolRegistry {
+        &self.tool_registry
+    }
+
+    pub fn audit_logger(&self) -> &AuditLogger {
+        &self.audit_logger
+    }
+
+    #[cfg(test)]
+    pub fn set_command_runner(&mut self, runner: Arc<dyn CommandRunner>) {
+        self.command_runner = runner;
     }
 
     pub fn active_backend(&self) -> &ActiveBackend {
@@ -74,7 +109,7 @@ impl AgentSession {
     }
 
     pub fn active_model_label(&self) -> String {
-        match &self.backend {
+        let base = match &self.backend {
             ActiveBackend::Ollama(_) => self.config.model.clone(),
             ActiveBackend::Neural(nb) => nb.model_label(),
             ActiveBackend::Claude(cb) => format!(
@@ -90,6 +125,11 @@ impl AgentSession {
                     .as_deref()
                     .unwrap_or_else(|| ob.default_model())
             ),
+        };
+        if self.agent_mode_enabled {
+            format!("{} | AGENTE:RO", base)
+        } else {
+            base
         }
     }
 
@@ -408,17 +448,32 @@ impl AgentSession {
             .remote_model_override
             .as_deref()
             .unwrap_or(&self.config.model);
-        let backend_resp = self.backend.as_model_backend().generate(
-            BackendRequest {
-                model: target_model,
-                messages: &request_messages,
-                tools: &[],
-                user_prompt: trimmed,
-                timeout_override: None,
-            },
-            on_chunk,
-        )?;
-        let raw_reply = backend_resp.into_display_text();
+        let raw_reply = if self.agent_mode_enabled {
+            let outcome = run_readonly_agent_turn(
+                self.backend.as_model_backend(),
+                target_model,
+                &request_messages,
+                trimmed,
+                &self.tool_registry,
+                self.command_runner.as_ref(),
+                &self.audit_logger,
+                AgentLoopLimits::default(),
+                on_chunk,
+            )?;
+            outcome.final_reply
+        } else {
+            let backend_resp = self.backend.as_model_backend().generate(
+                BackendRequest {
+                    model: target_model,
+                    messages: &request_messages,
+                    tools: &[],
+                    user_prompt: trimmed,
+                    timeout_override: None,
+                },
+                on_chunk,
+            )?;
+            backend_resp.into_display_text()
+        };
         let reply = crate::chat::guardrails::apply_advisory_guardrails(trimmed, &raw_reply);
 
         let _ = self.storage.save_conversation_turn(

@@ -1,3 +1,4 @@
+use crate::chat::backend::{BackendResponse, ToolCall, ToolSpec};
 use crate::chat::config::AppConfig;
 use crate::chat::models::{Message, OllamaHealth};
 use reqwest::blocking::Client;
@@ -24,10 +25,26 @@ struct ChatOptions {
 }
 
 #[derive(Debug, Serialize)]
+struct OllamaFunctionDef<'a> {
+    name: &'a str,
+    description: &'a str,
+    parameters: &'a serde_json::Value,
+}
+
+#[derive(Debug, Serialize)]
+struct OllamaToolDef<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: OllamaFunctionDef<'a>,
+}
+
+#[derive(Debug, Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
     messages: &'a [Message],
     stream: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<OllamaToolDef<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     keep_alive: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -45,8 +62,23 @@ struct ChatResponse {
 }
 
 #[derive(Debug, Deserialize)]
+struct OllamaToolCallFunction {
+    name: String,
+    #[serde(default)]
+    arguments: serde_json::Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct OllamaToolCallPayload {
+    function: OllamaToolCallFunction,
+}
+
+#[derive(Debug, Deserialize)]
 struct ChatMessagePayload {
+    #[serde(default)]
     content: String,
+    #[serde(default)]
+    tool_calls: Vec<OllamaToolCallPayload>,
 }
 
 /// Detalhes técnicos opcionais reportados pelo endpoint `/api/tags` do Ollama.
@@ -304,6 +336,7 @@ impl OllamaClient {
         &self,
         model: &str,
         messages: &[Message],
+        tools: &[ToolSpec],
         stream: bool,
         timeout_override: Option<Duration>,
     ) -> Result<reqwest::blocking::Response, OllamaChatOutcome> {
@@ -315,12 +348,24 @@ impl OllamaClient {
         }
 
         let url = format!("{}/api/chat", self.base_url);
+        let wire_tools: Vec<OllamaToolDef<'_>> = tools
+            .iter()
+            .map(|t| OllamaToolDef {
+                kind: "function",
+                function: OllamaFunctionDef {
+                    name: &t.name,
+                    description: &t.description,
+                    parameters: &t.input_schema,
+                },
+            })
+            .collect();
         let payload = ChatRequest {
             model,
             messages,
             stream,
+            tools: wire_tools,
             keep_alive: if stream { Some("15m") } else { None },
-            options: if stream {
+            options: if stream || !tools.is_empty() {
                 Some(ChatOptions { num_ctx: 4096 })
             } else {
                 None
@@ -421,7 +466,7 @@ impl OllamaClient {
         messages: &[Message],
         timeout_override: Option<Duration>,
     ) -> OllamaChatOutcome {
-        let response = match self.post_chat_request(model, messages, false, timeout_override) {
+        let response = match self.post_chat_request(model, messages, &[], false, timeout_override) {
             Ok(resp) => resp,
             Err(outcome) => return outcome,
         };
@@ -473,6 +518,80 @@ impl OllamaClient {
         }
     }
 
+    /// Envia requisição com ferramentas (`tools`) ao `/api/chat` do Ollama (`C6`/`C9` — Fase 5),
+    /// retornando `BackendResponse::ToolCalls` ou `BackendResponse::Text`.
+    pub fn send_chat_with_tools(
+        &self,
+        model: &str,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        timeout_override: Option<Duration>,
+    ) -> Result<BackendResponse, String> {
+        let response = match self.post_chat_request(model, messages, tools, false, timeout_override)
+        {
+            Ok(resp) => resp,
+            Err(OllamaChatOutcome::Timeout { message })
+            | Err(OllamaChatOutcome::Error { message, .. }) => return Err(message),
+            Err(_) => {
+                return Err("Estado inesperado ao enviar ferramentas para o Ollama.".to_string())
+            }
+        };
+
+        let url = format!("{}/api/chat", self.base_url);
+        let chat_resp: ChatResponse = response.json().map_err(|e| {
+            format!(
+                "O serviço em '{}' respondeu com formato JSON inválido ao avaliar ferramentas.\nDetalhe técnico: {}",
+                url,
+                Self::sanitize_diagnostic(&e.to_string())
+            )
+        })?;
+
+        if let Some(err_msg) = chat_resp.error {
+            return Err(format!(
+                "O Ollama reportou um erro ao executar '{}' com ferramentas: {}",
+                model,
+                Self::sanitize_diagnostic(&err_msg)
+            ));
+        }
+
+        let Some(msg) = chat_resp.message else {
+            return Err(format!(
+                "O modelo '{}' no Ollama respondeu sem payload de mensagem.",
+                model
+            ));
+        };
+
+        let text = msg.content.trim().to_string();
+        if !msg.tool_calls.is_empty() {
+            let calls = msg
+                .tool_calls
+                .into_iter()
+                .enumerate()
+                .map(|(i, tc)| ToolCall {
+                    id: format!("ollama_call_{}", i + 1),
+                    name: tc.function.name,
+                    arguments: if tc.function.arguments.is_null() {
+                        serde_json::json!({})
+                    } else {
+                        tc.function.arguments
+                    },
+                })
+                .collect();
+            return Ok(BackendResponse::ToolCalls {
+                assistant_text: if text.is_empty() { None } else { Some(text) },
+                calls,
+            });
+        }
+
+        if text.is_empty() {
+            return Err(format!(
+                "O modelo '{}' no Ollama respondeu sem conteúdo nem chamadas de ferramenta.",
+                model
+            ));
+        }
+        Ok(BackendResponse::Text(text))
+    }
+
     /// Envia o histórico da conversa ao endpoint `/api/chat` com `stream: true`, entregando
     /// cada fragmento de texto incrementalmente via `on_chunk` e retornando a resposta completa.
     pub fn send_chat_streaming<F>(
@@ -484,7 +603,7 @@ impl OllamaClient {
     where
         F: FnMut(&str),
     {
-        let response = match self.post_chat_request(model, messages, true, None) {
+        let response = match self.post_chat_request(model, messages, &[], true, None) {
             Ok(resp) => resp,
             Err(OllamaChatOutcome::Timeout { message })
             | Err(OllamaChatOutcome::Error { message, .. }) => return Err(message),
