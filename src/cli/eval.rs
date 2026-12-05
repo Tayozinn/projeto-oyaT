@@ -366,9 +366,14 @@ fn run_eval_run<W: Write>(
             .map_err(|msg| CliError::runtime(format!("[ERRO NA AVALIAÇÃO]\n{}", msg)))?
         }
         remote_kind => {
-            let (preset, preset_model) = remote_kind
-                .resolve_openai_preset_and_default_model()
-                .expect("OpenAI-compat preset kind");
+            let Some((preset, preset_model)) =
+                remote_kind.resolve_openai_preset_and_default_model()
+            else {
+                return Err(CliError::runtime(format!(
+                    "[ERRO INTERNO DE BACKEND]\nBackend '{:?}' não possui preset OpenAI-compatível mapeado.",
+                    remote_kind
+                )));
+            };
             let timeout_secs = parsed
                 .timeout_secs
                 .unwrap_or(crate::chat::backend::DEFAULT_REMOTE_TIMEOUT_SECS);
@@ -414,9 +419,20 @@ fn run_eval_run<W: Write>(
         let reason = stats.early_abort_reason.as_deref().unwrap_or(
             "todas as execuções planejadas falharam, expiraram ou retornaram respostas vazias",
         );
+        let trimmed_backend = outcome.report.run_params.backend.trim();
+        let backend_label = if trimmed_backend.is_empty() {
+            "ollama"
+        } else {
+            trimmed_backend
+        };
+        let next_action = if backend_label.eq_ignore_ascii_case("ollama") {
+            "verifique o serviço Ollama local, os logs do modelo e os relatórios parciais gerados acima."
+        } else {
+            "verifique a conectividade, credenciais ou artefatos do backend selecionado, os logs e os relatórios parciais gerados acima."
+        };
         return Err(CliError::runtime(format!(
-            "[FALHA GLOBAL DETECTADA]\nCausa: {}\nPróxima ação: verifique o serviço Ollama local, os logs do modelo e os relatórios parciais gerados acima.",
-            reason
+            "[FALHA GLOBAL DETECTADA]\nBackend: {}\nCausa: {}\nPróxima ação: {}",
+            backend_label, reason, next_action
         )));
     }
 

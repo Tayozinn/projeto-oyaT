@@ -376,6 +376,11 @@ pub trait EvalModelClient {
     /// Retorna o endereço base configurado (ex.: `http://127.0.0.1:11434`).
     fn endpoint_url(&self) -> &str;
 
+    /// Identificador curto do backend avaliado (ex.: `"ollama"`, `"neural"`, `"claude"`, `"groq"`).
+    fn backend_id(&self) -> &str {
+        "ollama"
+    }
+
     /// Lista os modelos instalados localmente com seus metadados opcionais (sem baixar nada).
     fn list_models(&self) -> Result<Vec<InstalledModelInfo>, String>;
 
@@ -1003,7 +1008,9 @@ where
     }
 
     let run_params = EvalRunParams {
+        backend: client.backend_id().to_string(),
         ollama_url: client.endpoint_url().to_string(),
+        use_kb: config.use_kb,
         concurrency: FIXED_EVAL_CONCURRENCY,
         timeout_secs: config.timeout_secs,
         max_duration_secs: config.max_duration.map(|d| d.as_secs()),
@@ -1440,5 +1447,116 @@ mod tests {
         let err_judge =
             run_evaluation(&client, &cfg_judge).expect_err("deve rejeitar juiz não instalado");
         assert!(err_judge.contains("não está instalado"));
+    }
+
+    #[test]
+    fn test_h8_eval_records_backend_and_use_kb_and_avoids_hardcoded_ollama_labels() {
+        struct NonOllamaMockClient {
+            captured_messages: RefCell<Vec<Vec<Message>>>,
+        }
+
+        impl EvalModelClient for NonOllamaMockClient {
+            fn backend_id(&self) -> &str {
+                "groq"
+            }
+
+            fn endpoint_url(&self) -> &str {
+                "https://api.groq.com/openai/v1"
+            }
+
+            fn list_models(&self) -> Result<Vec<InstalledModelInfo>, String> {
+                Ok(vec![InstalledModelInfo {
+                    name: "llama-3.3-70b-versatile".to_string(),
+                    model: Some("llama-3.3-70b-versatile".to_string()),
+                    modified_at: None,
+                    size: None,
+                    digest: None,
+                    details: None,
+                }])
+            }
+
+            fn chat_with_timeout(
+                &self,
+                _model: &str,
+                messages: &[Message],
+                _timeout: Duration,
+            ) -> ModelChatResult {
+                self.captured_messages.borrow_mut().push(messages.to_vec());
+                ModelChatResult::Succeeded {
+                    content: "Use `df -hT` e `journalctl --no-pager -n 50` em modo somente leitura para diagnosticar antes de qualquer alteração.".to_string(),
+                    reported_model: Some("llama-3.3-70b-versatile".to_string()),
+                }
+            }
+        }
+
+        let tmp = TempDirGuard::new("h8_backend_kb_metadata");
+        let client = NonOllamaMockClient {
+            captured_messages: RefCell::new(Vec::new()),
+        };
+
+        let mut cfg = EvalRunConfig::new("llama-3.3-70b-versatile");
+        cfg.dataset_path = real_dataset_path();
+        cfg.out_dir = tmp.path.clone();
+        cfg.filter.limit = Some(3);
+        cfg.use_kb = true;
+
+        let outcome = run_evaluation(&client, &cfg).expect("eval com --with-kb deve suceder");
+
+        // 1. `--with-kb` deve realmente injetar nota de grounding em pelo menos um caso do dataset
+        let captured = client.captured_messages.borrow();
+        assert_eq!(captured.len(), 3);
+        let kb_injected = captured.iter().any(|msgs| {
+            msgs.iter().any(|m| {
+                m.role == Role::System && m.content.contains("REFERÊNCIA TÉCNICA LOCAL VERIFICADA")
+            })
+        });
+        assert!(
+            kb_injected,
+            "--with-kb deve injetar notas de grounding da KB local no prompt dos casos relevantes"
+        );
+
+        // 2. `report.json` deve conter `backend` e `use_kb: true` mantendo `ollama_url` por compatibilidade
+        let json_raw =
+            std::fs::read_to_string(&outcome.paths.json_path).expect("deve ler report.json");
+        let json_val: serde_json::Value =
+            serde_json::from_str(&json_raw).expect("report.json deve ser JSON válido");
+        assert_eq!(
+            json_val["run_params"]["use_kb"],
+            serde_json::json!(true),
+            "report.json deve registrar use_kb=true"
+        );
+        assert_eq!(
+            json_val["run_params"]["backend"],
+            serde_json::json!("groq"),
+            "report.json deve registrar o backend utilizado"
+        );
+        assert_eq!(
+            json_val["run_params"]["ollama_url"],
+            "https://api.groq.com/openai/v1"
+        );
+
+        // 3. `report.md` não pode hardcodar rótulos do Ollama quando o backend não é Ollama
+        let md_raw =
+            std::fs::read_to_string(&outcome.paths.markdown_path).expect("deve ler report.md");
+        assert!(
+            !md_raw.contains("Endpoint local Ollama"),
+            "report.md não deve hardcodar 'Endpoint local Ollama'"
+        );
+        assert!(
+            !md_raw.contains("Identificação informada pelo Ollama"),
+            "report.md não deve hardcodar 'Identificação informada pelo Ollama'"
+        );
+        assert!(
+            md_raw.contains("| Endpoint do backend | `https://api.groq.com/openai/v1` |"),
+            "report.md deve exibir 'Endpoint do backend' para backends não-Ollama"
+        );
+        assert!(
+            md_raw.contains("| Base de conhecimento (`--with-kb`) | `Ativada` |"),
+            "report.md deve registrar o estado de --with-kb"
+        );
+        assert!(
+            md_raw.contains("| Backend | `groq` |"),
+            "report.md deve registrar o backend usado"
+        );
     }
 }

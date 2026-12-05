@@ -69,7 +69,11 @@ pub struct ReportMetadata {
 /// Parâmetros relevantes usados na execução.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvalRunParams {
+    #[serde(default = "default_eval_backend")]
+    pub backend: String,
     pub ollama_url: String,
+    #[serde(default)]
+    pub use_kb: bool,
     pub concurrency: usize,
     pub timeout_secs: u64,
     pub max_duration_secs: Option<u64>,
@@ -80,6 +84,10 @@ pub struct EvalRunParams {
     pub limit: Option<usize>,
     pub out_dir: String,
     pub system_prompt_mode: String,
+}
+
+fn default_eval_backend() -> String {
+    "ollama".to_string()
 }
 
 /// Identificação do modelo avaliado (ou juiz) conforme informado pelo Ollama local.
@@ -1028,15 +1036,31 @@ pub fn render_markdown_report(report: &EvalReport) -> String {
         md_cell(&report.metadata.finished_at_utc),
         report.metadata.duration_ms
     ));
+    let trimmed_backend = report.run_params.backend.trim();
+    let backend_label = if trimmed_backend.is_empty() {
+        "ollama"
+    } else {
+        trimmed_backend
+    };
+    let is_ollama_backend = backend_label.eq_ignore_ascii_case("ollama");
+    md.push_str(&format!("| Backend | `{}` |\n", md_cell(backend_label)));
     md.push_str(&format!(
         "| Modelo solicitado / resolvido | `{}` / `{}` |\n",
         md_cell(&report.model.requested_name),
         md_cell(&report.model.resolved_name)
     ));
-    md.push_str(&format!(
-        "| Identificação informada pelo Ollama | {} |\n",
-        md_cell(&format_model_ident(&report.model))
-    ));
+    if is_ollama_backend {
+        md.push_str(&format!(
+            "| Identificação informada pelo Ollama | {} |\n",
+            md_cell(&format_model_ident(&report.model))
+        ));
+    } else {
+        md.push_str(&format!(
+            "| Identificação do modelo (`{}`) | {} |\n",
+            md_cell(backend_label),
+            md_cell(&format_model_ident(&report.model))
+        ));
+    }
     if let Some(jm) = &report.judge_model {
         md.push_str(&format!(
             "| Juiz local opcional (**estimativa**) | `{}` ({}) |\n",
@@ -1071,9 +1095,23 @@ pub fn render_markdown_report(report: &EvalReport) -> String {
     // 2. Parâmetros de execução
     md.push_str("## 2. Parâmetros de Execução\n\n");
     md.push_str("| Parâmetro | Valor |\n|---|---|\n");
+    let endpoint_label = if is_ollama_backend {
+        "Endpoint local Ollama"
+    } else {
+        "Endpoint do backend"
+    };
     md.push_str(&format!(
-        "| Endpoint local Ollama | `{}` |\n",
+        "| {} | `{}` |\n",
+        endpoint_label,
         md_cell(&report.run_params.ollama_url)
+    ));
+    md.push_str(&format!(
+        "| Base de conhecimento (`--with-kb`) | `{}` |\n",
+        if report.run_params.use_kb {
+            "Ativada"
+        } else {
+            "Desativada"
+        }
     ));
     md.push_str(&format!(
         "| Concorrência | `{}` |\n",
@@ -1645,7 +1683,9 @@ uma unidade associada. Em comparação com o cron, oferece integração nativa c
             started_at: started,
             finished_at: finished,
             run_params: EvalRunParams {
+                backend: "ollama".to_string(),
                 ollama_url: "http://127.0.0.1:11434".to_string(),
+                use_kb: false,
                 concurrency: 1,
                 timeout_secs: 60,
                 max_duration_secs: Some(25_200),
@@ -1863,5 +1903,29 @@ uma unidade associada. Em comparação com o cron, oferece integração nativa c
         assert!(md.contains("- Comentário do juiz: Comentário ## Bloco \\| pipe com controle\n"));
         assert!(!md.contains("\n# Injected Heading"));
         assert!(!md.contains("\n## Bloco"));
+    }
+
+    #[test]
+    fn legacy_eval_run_params_json_defaults_backend_and_use_kb() {
+        let legacy_json = serde_json::json!({
+            "ollama_url": "http://127.0.0.1:11434",
+            "concurrency": 1,
+            "timeout_secs": 60,
+            "max_duration_secs": null,
+            "repeat": 1,
+            "judge_model": null,
+            "categories_filter": [],
+            "case_ids_filter": [],
+            "limit": null,
+            "out_dir": "eval_reports",
+            "system_prompt_mode": "default_consultive_reproducible"
+        })
+        .to_string();
+
+        let parsed: EvalRunParams = serde_json::from_str(&legacy_json)
+            .expect("deve desserializar EvalRunParams legado sem backend nem use_kb");
+        assert_eq!(parsed.backend, "ollama");
+        assert!(!parsed.use_kb);
+        assert_eq!(parsed.ollama_url, "http://127.0.0.1:11434");
     }
 }
