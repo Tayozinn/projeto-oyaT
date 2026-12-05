@@ -12,7 +12,7 @@ Por padrão, o binário continua **100% local e privado via `ollama`** (restrito
 | --- | --- | --- | --- | --- |
 | `ollama` *(padrão)* | Local (loopback) | *(nenhuma)* | `config.toml` (`qwen2.5:14b` / `qwen2.5:3b`) | Regra estrita anti-SSRF (somente loopback). |
 | `neural` | Local (in-process) | *(nenhuma)* | `checkpoints/servermind-neural-110m-int8` | Motor próprio Rust (`FP32` ou `SMQ1 INT8`). |
-| `claude` | Remoto (HTTPS) | `ANTHROPIC_API_KEY` | `claude-sonnet-4-20250514` | API oficial Anthropic Messages (`/v1/messages`) + `tools` nativo. |
+| `claude` | Remoto (HTTPS) | `ANTHROPIC_API_KEY` | `claude-sonnet-4-0` | API oficial Anthropic Messages (`/v1/messages`) + `tools` nativo. |
 | `gemini` | Remoto (HTTPS) | `GEMINI_API_KEY` | `gemini-flash-latest` | Google AI Studio (**possui tier gratuito sem cartão**). |
 | `groq` | Remoto (HTTPS) | `GROQ_API_KEY` | `openai/gpt-oss-120b` | Groq Cloud (**possui tier gratuito em baixa latência**). |
 | `mistral` | Remoto (HTTPS) | `MISTRAL_API_KEY` | `mistral-small-latest` | Mistral La Plateforme (**Free Mode sem cartão**). |
@@ -38,8 +38,8 @@ Você pode listar todos os atalhos e verificar quais variáveis já estão defin
 
 1. **Chaves exclusivamente em variáveis de ambiente:** nenhuma chave de API é lida ou persistida em `config.toml` nem em `servermind.db`.
 2. **Redação automática antes do envio (`src/chat/redaction.rs`):** antes de qualquer requisição sair para `claude`, `gemini`, `groq`, `openrouter` ou `openai`, todo o histórico passa por `redact_messages_for_remote`, mascarando:
-   - Blocos PEM (`-----BEGIN ... PRIVATE KEY-----`);
-   - Credenciais em URIs (`postgres://user:senha@host` -> `postgres://user:[SENHA_REDIGIDA]@host`);
+   - Blocos PEM (`-----BEGIN ... PRIVATE KEY-----`, incluindo `ENCRYPTED PRIVATE KEY`);
+   - Credenciais em URIs (`postgres://`, `mysql://`, `redis://`, `amqp://`, `http://`, `https://`, `ftp://`, `sftp://` -> `user:[SENHA_REDIGIDA]@host`, inclusive URIs aninhadas);
    - Cabeçalhos `Authorization: Bearer ...` e tokens JWT;
    - Prefixos conhecidos (`sk-ant-`, `sk-proj-`, `sk-`, `ghp_`, `github_pat_`, `glpat-`, `xoxb-`, `gsk_`, `AIza`, `AKIA`);
    - Atribuições `password=...`, `secret=...`, `api_key=...`, `token=...` e flags `-p<segredo>`.
@@ -105,4 +105,4 @@ Execução realizada em `2026-11-27` sobre `eval/cases_v1.json` (`v1.1.0`, SHA-2
 ### Conclusões técnicas do baseline
 
 - O pipeline `eval run` agora avalia **sob a mesma régua determinística** modelos locais no Ollama, checkpoints neurais próprios e APIs remotas (`Claude`, `Gemini`, `Groq`, `OpenRouter`, `OpenAI`).
-- O salto do checkpoint próprio `v3` (`4.33/12`) para o `110m-int8` (`5.33/12`) confirma ganho mensurável de escala/quantização, mas a distância para um LLM de `3B` instruído (`qwen2.5:3b` com `12.00/12`) evidencia na prática por que separar **cérebro trocável (`ModelBackend`)** das **ferramentas reais de diagnóstico (Fase 4)** é a decisão arquitetural correta para tornar o ServerMind útil em operação real.
+- O salto do checkpoint próprio `v3` (`4.33/12`) para o `110m-int8` (`5.33/12`) confirma ganho mensurável de escala/quantização, mas a distância para um LLM de `3B` instruído (`qwen2.5:3b` com `12.00/12`) evidencia na prática por que separar **cérebro trocável (`ModelBackend`)** das **ferramentas reais de diagnóstico (Fase 5)** é a decisão arquitetural correta para tornar o ServerMind útil em operação real.

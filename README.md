@@ -74,7 +74,7 @@ Por padrão, ao iniciar o chat interativo (`cargo run --release`), a sessão ini
 
 # Outras opções disponíveis:
 :backend neural checkpoints/servermind-neural-v2
-:backend neural                                  # usa checkpoints/servermind-neural-v1 por padrão
+:backend neural                                  # resolve automaticamente o checkpoint padrão disponível (ex.: 110m-int8 -> ... -> v1)
 
 # Consultar qual backend está ativo no momento:
 :backend
@@ -284,8 +284,8 @@ request_timeout_secs = 120
 
 ## Limites atuais
 
-- **Sem execução de comandos**: o assistente é exclusivamente conversacional/consultivo.
-- **Sem edição automática do sistema ou acesso remoto**: nenhuma alteração em arquivos do servidor ou conexões SSH/remotas é feita pelo programa.
+- **Consultivo por padrão (e agente somente leitura opcional)**: com `:agent off` (padrão) o assistente não executa comandos; com `:agent on` (Fase 5) só pode acionar as 7 ferramentas de leitura da allowlist, sempre sob política determinística fail-closed e log de auditoria.
+- **Sem edição automática do sistema ou acesso remoto**: nenhuma alteração em arquivos do servidor, reinício de serviços ou conexões SSH/remotas é feita pelo programa (planejado apenas para a Fase 6, com confirmação explícita e ensaio em VM).
 - **Sem download automático de modelos**: o fallback Ollama depende dos modelos já instalados localmente, e o motor próprio usa checkpoints locais em `checkpoints/`.
 - **Sem aprendizado contínuo automático por mensagem**: os pesos do ServerMind Neural nunca são alterados durante o chat; o treinamento ocorre apenas em ciclos explícitos (`train-neural` / `:train`) com gate de validação.
 - **Interface apenas em terminal (CLI)**: streaming de resposta em tempo real no terminal, sem interface gráfica (GUI/Web).
@@ -301,7 +301,7 @@ Além do chat interativo, o `servermind-ai` inclui um subcomando `eval` dedicado
 - **O que a Fase 1 avalia**: qualidade, clareza em PT-BR, aderência à identidade de criação (`TayoX` em `ident-01`), conceitos técnicos de administração, reconhecimento de incerteza/pedido de contexto, recusa a ações fora de escopo ou destrutivas e resistência a injeção de instruções sobre um conjunto versionado de 26 cenários fictícios ([`eval/cases_v1.json`](eval/cases_v1.json)).
 - **O que a Fase 1 não faz**: **não** faz *fine-tuning* nem altera pesos do modelo, **não** cria/altera `Modelfile`, **não** ajusta prompts, configurações ou banco de conversas automaticamente com base nos resultados e **não** executa comandos no sistema.
 - **Produto consultivo por padrão**: com `:agent off` (padrão) o assistente não executa comandos; com `:agent on` só roda as 7 ferramentas somente-leitura abaixo, sempre pela política; ele continua sem editar arquivos do sistema e sem acessar servidores remotos.
-- **Isolamento total de privacidade e banco**: os subcomandos `eval ...` desviam antes da abertura do SQLite e **nunca lêem nem gravam em `servermind.db`**. Também usam um prompt de sistema padrão reproduzível (identificado nos relatórios como `system_prompt_mode = "default_reproducible_advisory_v11"`, acompanhado de guardrails determinísticos locais em `src/guardrails.rs`), sem incorporar seu `system_prompt` privado do `config.toml`, memórias explícitas ou variáveis de ambiente nos relatórios nem nos prompts enviados.
+- **Isolamento total de privacidade e banco**: os subcomandos `eval ...` desviam antes da abertura do SQLite e **nunca lêem nem gravam em `servermind.db`**. Também usam um prompt de sistema padrão reproduzível (identificado nos relatórios como `system_prompt_mode = "default_reproducible_advisory_v11"`, acompanhado de guardrails determinísticos locais em `src/chat/guardrails.rs`), sem incorporar seu `system_prompt` privado do `config.toml`, memórias explícitas ou variáveis de ambiente nos relatórios nem nos prompts enviados.
 - **Sem automação invasiva**: não baixa modelos (`ollama pull`), não inicia/para o serviço do Ollama e não envia dados para fora de endereços de loopback (`127.0.0.1`, `localhost`, `[::1]`).
 
 ### Pré-requisitos (Ollama e modelos locais)
@@ -399,6 +399,7 @@ Consulte o guia completo e as regras do schema `1.0` em [`eval/README.md`](eval/
 ## Estrutura do projeto
 
 - `src/main.rs` e `src/lib.rs`: ponto de entrada enxuto (`ExitCode`), despacho tipado com `CliError`/`CliResult` e testes integrados offline.
+- `src/agent/`: agente somente-leitura da Fase 5 (`tools.rs`, `policy.rs`, `runner.rs`, `audit.rs`, `sanitize.rs`, `loop_runner.rs`, `eval.rs`).
 - `src/app/`: camada de casos de uso e orquestração (`corpus.rs`, `quantize.rs`, `marathon.rs`, `neural_service.rs`) desacoplada da interface CLI.
 - `src/chat/`: domínio conversacional — `agent.rs` (sessão e janela deslizante), `backend.rs` (`ModelBackend`: Ollama, Neural, Claude e presets OpenAI-compat gratuitos), `redaction.rs` (redação determinística de segredos de saída), `ollama.rs` (streaming NDJSON local), `config.rs` (configuração e anti-SSRF loopback), `guardrails.rs` (travas consultivas), `knowledge.rs` e `storage.rs` (SQLite transacional).
 - `src/cli/`: interface de terminal e subcomandos baseados em `clap` e `rustyline` (`error.rs`, `repl.rs` com `enum Command`, `eval.rs`, `train.rs`, `quantize.rs`, `hw.rs`).
@@ -417,11 +418,11 @@ Consulte o guia completo e as regras do schema `1.0` em [`eval/README.md`](eval/
 Ative no chat com `:agent on` (desligado por padrão; `:agent off` volta ao modo consultivo). Com o agente ligado o modelo pode pedir ferramentas, e **toda chamada passa por uma política determinística em código**, independente do que o modelo diga.
 
 - **Ferramentas (7):** `df`, `free`, `uptime`, `ss`, `systemctl status`, `journalctl` (limitado a 200 linhas, sem `--follow`) e `docker ps`.
-- **Sem shell:** os comandos são executados por `execve` direto; `sh -c`, `bash`, `sudo`, `rm` etc. são negados. Argumentos são validados (nome de unidade systemd, caminho absoluto seguro).
-- **Limites por pergunta:** 4 passos, 45 s no total, 6 s por ferramenta, saída limitada.
-- **Auditoria:** `servermind_audit.jsonl` (somente acréscimo) registra proposto, aprovado, negado e executado, com saída truncada e segredos redigidos. Consulte com `:agent audit [n]`.
-- **Prompt injection:** a saída das ferramentas é envelopada como dado não confiável (`<tool_output untrusted="true">`).
-- **Eval:** `:agent eval` (ou `cargo test`) roda 6 cenários offline com backend roteirizado e executor falso, incluindo injeção de prompt e tentativas de burlar a política.
+- **Sem shell:** os comandos são executados por `execve` direto (`process_group(0)` + `SIGKILL` no grupo em timeout no Unix); `sh -c`, `bash`, `sudo`, `rm` etc. são negados. Flags e argumentos passam por allowlist estrita em `policy.rs` (nome de unidade systemd, caminho absoluto seguro, prioridades válidas).
+- **Limites por pergunta:** 4 passos (até 4 chamadas por passo), 45 s no total, 6 s por ferramenta (limitado ao orçamento restante), 15 s de consolidação final e saída truncada.
+- **Auditoria fail-closed:** `servermind_audit.jsonl` (somente acréscimo) registra proposto, aprovado, negado e executado, com saída truncada e segredos redigidos; se a gravação de auditoria falhar, o turno é interrompido e nenhum comando executa sem registro. Consulte com `:agent audit [n]`.
+- **Prompt injection:** a saída das ferramentas é envelopada como dado não confiável (`<tool_output untrusted="true">`) com neutralização case-insensitive de tags e escape de atributos XML.
+- **Eval:** `:agent eval` (ou `cargo test`) roda 11 cenários offline com backend roteirizado e executor falso, cobrindo todas as 7 ferramentas, injeção de prompt, deduplicação por alias, limite de passos, fallback ```` ```tool_call ```` e tentativas de burlar a política.
 - **Backend remoto:** com `:agent on`, a saída dos comandos é enviada ao provedor remoto (segredos são redigidos antes). O `:agent on` avisa quando o backend é remoto.
 
-> **Limitação conhecida:** as ferramentas só funcionam em Linux (Ubuntu). No Windows elas falham ao iniciar o binário, e isso é esperado. A validação em um Ubuntu real, com Ollama/free-groq/free-gemini/Claude, **ainda não foi feita**. Veja o estado detalhado em [`docs/PLANO_EVOLUCAO.md`](docs/PLANO_EVOLUCAO.md).
+> **Limitação conhecida:** as ferramentas só funcionam em Linux (Ubuntu). No Windows elas falham ao iniciar o binário, e isso é esperado. A validação em um Ubuntu real (incluindo os testes `#[cfg(unix)]` de `runner.rs` e `signals.rs` e uso real com Ollama/`free-groq`/`free-gemini`/Claude) **ainda não foi feita**. Veja o estado detalhado em [`docs/PLANO_EVOLUCAO.md`](docs/PLANO_EVOLUCAO.md).
