@@ -5,14 +5,21 @@ on:
     branches: ["master", "main"]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
 
 jobs:
   check:
-    name: Format, Clippy & Tests
-    runs-on: ubuntu-latest
+    name: Format, Clippy & Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -26,6 +33,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Check formatting (cargo fmt)
+        if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
 
       - name: Run Clippy (cargo clippy -D warnings)
