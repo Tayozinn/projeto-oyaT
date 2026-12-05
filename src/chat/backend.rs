@@ -344,9 +344,12 @@ impl ModelBackend for OllamaBackend {
         }
 
         if let Some(cb) = on_chunk {
-            let text = self
-                .client
-                .send_chat_streaming(req.model, req.messages, cb)?;
+            let text = self.client.send_chat_streaming(
+                req.model,
+                req.messages,
+                req.timeout_override,
+                cb,
+            )?;
             return Ok(BackendResponse::Text(text));
         }
 
@@ -424,6 +427,10 @@ impl ModelBackend for NeuralBackend {
 }
 
 impl EvalModelClient for NeuralBackend {
+    fn backend_id(&self) -> &str {
+        ModelBackend::backend_id(self)
+    }
+
     fn endpoint_url(&self) -> &str {
         ModelBackend::endpoint_url(self)
     }
@@ -530,9 +537,9 @@ struct AnthropicToolPayload<'a> {
 }
 
 #[derive(Serialize)]
-struct AnthropicMessage<'a> {
+struct AnthropicMessage {
     role: &'static str,
-    content: &'a str,
+    content: String,
 }
 
 #[derive(Serialize)]
@@ -541,7 +548,7 @@ struct AnthropicRequest<'a> {
     max_tokens: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     system: Option<String>,
-    messages: Vec<AnthropicMessage<'a>>,
+    messages: Vec<AnthropicMessage>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<AnthropicToolPayload<'a>>,
 }
@@ -580,6 +587,52 @@ struct AnthropicErrorEnvelope {
 struct AnthropicErrorDetail {
     #[serde(default)]
     message: Option<String>,
+}
+
+/// Normaliza mensagens para os requisitos estritos de `/v1/messages` da Anthropic:
+/// separa `system`, ignora mensagens vazias, descarta `assistant` órfãos no início após recorte
+/// de histórico (primeira mensagem sempre `user`) e mescla mensagens consecutivas de mesmo papel.
+fn normalize_anthropic_messages(messages: &[Message]) -> (Vec<String>, Vec<AnthropicMessage>) {
+    let mut system_parts = Vec::new();
+    let mut chat_msgs: Vec<AnthropicMessage> = Vec::new();
+
+    for m in messages {
+        let trimmed = m.content.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match m.role {
+            Role::System => system_parts.push(trimmed.to_string()),
+            Role::User | Role::Assistant => {
+                let role = if m.role == Role::User {
+                    "user"
+                } else {
+                    "assistant"
+                };
+                if chat_msgs.is_empty() && role != "user" {
+                    continue;
+                }
+                if let Some(last) = chat_msgs.last_mut() {
+                    if last.role == role {
+                        last.content.push_str("\n\n");
+                        last.content.push_str(trimmed);
+                        continue;
+                    }
+                }
+                chat_msgs.push(AnthropicMessage {
+                    role,
+                    content: trimmed.to_string(),
+                });
+            }
+        }
+    }
+
+    // Evita terminar em `assistant` (prefill indesejado / rejeitado por modelos Claude 4.x)
+    while matches!(chat_msgs.last(), Some(m) if m.role == "assistant") {
+        chat_msgs.pop();
+    }
+
+    (system_parts, chat_msgs)
 }
 
 impl ClaudeBackend {
@@ -661,25 +714,7 @@ impl ClaudeBackend {
         let (redacted_msgs, _) =
             prepare_remote_messages(req.messages, self.limits.max_history_messages);
 
-        let mut system_parts = Vec::new();
-        let mut chat_msgs = Vec::new();
-        for m in &redacted_msgs {
-            match m.role {
-                Role::System => {
-                    if !m.content.trim().is_empty() {
-                        system_parts.push(m.content.trim().to_string());
-                    }
-                }
-                Role::User => chat_msgs.push(AnthropicMessage {
-                    role: "user",
-                    content: &m.content,
-                }),
-                Role::Assistant => chat_msgs.push(AnthropicMessage {
-                    role: "assistant",
-                    content: &m.content,
-                }),
-            }
-        }
+        let (system_parts, chat_msgs) = normalize_anthropic_messages(&redacted_msgs);
         if chat_msgs.is_empty() {
             return Err((
                 "Nenhuma mensagem de usuário disponível para enviar ao Claude.".to_string(),
@@ -856,6 +891,10 @@ impl ModelBackend for ClaudeBackend {
 }
 
 impl EvalModelClient for ClaudeBackend {
+    fn backend_id(&self) -> &str {
+        ModelBackend::backend_id(self)
+    }
+
     fn endpoint_url(&self) -> &str {
         &self.base_url
     }
@@ -1156,12 +1195,36 @@ struct OpenAiChoice {
     message: OpenAiRespMessage,
 }
 
+/// Normaliza argumentos de chamadas de ferramenta recebidos de provedores OpenAI-compatíveis ou Ollama:
+/// - `null`, string vazia ou apenas espaços -> `{}` (compatível com ferramentas sem parâmetros como `free`/`uptime`)
+/// - string JSON válida -> valor JSON correspondente (`"null"` vira `{}`)
+/// - string malformada -> `{"raw": <texto>}` (rejeitada pela validação da ferramenta com feedback ao modelo)
+/// - valor JSON já estruturado (ex.: objeto) -> preservado como recebido
+pub(crate) fn normalize_tool_call_arguments(raw: serde_json::Value) -> serde_json::Value {
+    match raw {
+        serde_json::Value::Null => serde_json::json!({}),
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                serde_json::json!({})
+            } else {
+                match serde_json::from_str::<serde_json::Value>(trimmed) {
+                    Ok(serde_json::Value::Null) => serde_json::json!({}),
+                    Ok(parsed) => parsed,
+                    Err(_) => serde_json::json!({ "raw": s }),
+                }
+            }
+        }
+        other => other,
+    }
+}
+
 #[derive(Deserialize)]
 struct OpenAiRespMessage {
     #[serde(default)]
     content: Option<String>,
     #[serde(default)]
-    tool_calls: Vec<OpenAiRespToolCall>,
+    tool_calls: Option<Vec<OpenAiRespToolCall>>,
 }
 
 #[derive(Deserialize)]
@@ -1175,7 +1238,7 @@ struct OpenAiRespToolCall {
 struct OpenAiRespFunction {
     name: String,
     #[serde(default)]
-    arguments: String,
+    arguments: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -1418,22 +1481,15 @@ impl OpenAiCompatBackend {
             .trim()
             .to_string();
 
-        if !choice.message.tool_calls.is_empty() {
-            let calls = choice
-                .message
-                .tool_calls
+        let tool_calls = choice.message.tool_calls.unwrap_or_default();
+        if !tool_calls.is_empty() {
+            let calls = tool_calls
                 .into_iter()
-                .map(|tc| {
-                    let args_val =
-                        serde_json::from_str::<serde_json::Value>(&tc.function.arguments)
-                            .unwrap_or_else(
-                                |_| serde_json::json!({ "raw": tc.function.arguments }),
-                            );
-                    ToolCall {
-                        id: tc.id.unwrap_or_else(|| "call_1".to_string()),
-                        name: tc.function.name,
-                        arguments: args_val,
-                    }
+                .enumerate()
+                .map(|(idx, tc)| ToolCall {
+                    id: tc.id.unwrap_or_else(|| format!("call_{}", idx + 1)),
+                    name: tc.function.name,
+                    arguments: normalize_tool_call_arguments(tc.function.arguments),
                 })
                 .collect();
             Ok((
@@ -1492,6 +1548,10 @@ impl ModelBackend for OpenAiCompatBackend {
 }
 
 impl EvalModelClient for OpenAiCompatBackend {
+    fn backend_id(&self) -> &str {
+        ModelBackend::backend_id(self)
+    }
+
     fn endpoint_url(&self) -> &str {
         &self.base_url
     }
@@ -1915,5 +1975,232 @@ mod tests {
         assert!(catalog.contains("free-groq"));
         assert!(catalog.contains("free-mistral"));
         assert!(catalog.contains("free-openrouter"));
+    }
+
+    #[test]
+    fn test_openai_compat_handles_null_tool_calls_and_empty_arguments() {
+        // Caso 1: provedor retorna `"tool_calls": null` explícito em resposta de texto
+        let null_tools_json = serde_json::json!({
+            "model": "llama-3.3-70b-versatile",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Espaço em disco normal.",
+                    "tool_calls": null
+                }
+            }]
+        })
+        .to_string();
+        let (mock_url_1, handle_1) = spawn_single_shot_json_server("200 OK", null_tools_json);
+        let backend_1 = OpenAiCompatBackend::new(
+            OpenAiProviderPreset::Groq,
+            mock_url_1,
+            "gsk-chave-teste-123".to_string(),
+            "llama-3.3-70b-versatile".to_string(),
+            RemoteLimits::default(),
+        )
+        .unwrap();
+        let msgs = vec![Message::new(Role::User, "Como está o disco?")];
+        let res_1 = backend_1
+            .generate(
+                BackendRequest {
+                    model: "",
+                    messages: &msgs,
+                    tools: &[],
+                    user_prompt: "",
+                    timeout_override: None,
+                },
+                None,
+            )
+            .expect("deve aceitar 'tool_calls': null sem erro de deserialização");
+        let _ = handle_1.join().unwrap();
+        assert_eq!(
+            res_1,
+            BackendResponse::Text("Espaço em disco normal.".to_string())
+        );
+
+        // Caso 2: `arguments` vazio / só espaços / JSON válido / JSON malformado
+        let tool_calls_json = serde_json::json!({
+            "model": "llama-3.3-70b-versatile",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {
+                            "id": "call_free",
+                            "type": "function",
+                            "function": { "name": "free", "arguments": "" }
+                        },
+                        {
+                            "id": "call_uptime",
+                            "type": "function",
+                            "function": { "name": "uptime", "arguments": "   " }
+                        },
+                        {
+                            "id": "call_df",
+                            "type": "function",
+                            "function": { "name": "df", "arguments": "{\"path\":\"/var\"}" }
+                        },
+                        {
+                            "id": "call_bad",
+                            "type": "function",
+                            "function": { "name": "df", "arguments": "{quebrado" }
+                        }
+                    ]
+                }
+            }]
+        })
+        .to_string();
+        let (mock_url_2, handle_2) = spawn_single_shot_json_server("200 OK", tool_calls_json);
+        let backend_2 = OpenAiCompatBackend::new(
+            OpenAiProviderPreset::Groq,
+            mock_url_2,
+            "gsk-chave-teste-123".to_string(),
+            "llama-3.3-70b-versatile".to_string(),
+            RemoteLimits::default(),
+        )
+        .unwrap();
+        let res_2 = backend_2
+            .generate(
+                BackendRequest {
+                    model: "",
+                    messages: &msgs,
+                    tools: &[],
+                    user_prompt: "",
+                    timeout_override: None,
+                },
+                None,
+            )
+            .expect("deve parsear tool_calls com arguments vazios e válidos");
+        let _ = handle_2.join().unwrap();
+
+        match res_2 {
+            BackendResponse::ToolCalls {
+                assistant_text,
+                calls,
+            } => {
+                assert!(assistant_text.is_none());
+                assert_eq!(calls.len(), 4);
+                assert_eq!(calls[0].name, "free");
+                assert_eq!(calls[0].arguments, serde_json::json!({}));
+                // Garante que a ferramenta `free` aceita os argumentos normalizados
+                let registry = crate::agent::tools::ReadonlyToolRegistry::new();
+                registry
+                    .find("free")
+                    .unwrap()
+                    .build_validated_command(&calls[0].arguments)
+                    .expect("`free` deve aceitar arguments vazio normalizado para {}");
+
+                assert_eq!(calls[1].name, "uptime");
+                assert_eq!(calls[1].arguments, serde_json::json!({}));
+
+                assert_eq!(calls[2].name, "df");
+                assert_eq!(calls[2].arguments, serde_json::json!({ "path": "/var" }));
+
+                assert_eq!(calls[3].name, "df");
+                assert_eq!(
+                    calls[3].arguments,
+                    serde_json::json!({ "raw": "{quebrado" })
+                );
+            }
+            other => panic!("esperava BackendResponse::ToolCalls, obtido {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_h6_claude_backend_enforces_user_first_and_strict_role_alternation() {
+        let resp_json = serde_json::json!({
+            "id": "msg_h6",
+            "model": "claude-sonnet-4-0",
+            "content": [{ "type": "text", "text": "Ok, histórico normalizado." }]
+        })
+        .to_string();
+        let (mock_url, handle) = spawn_single_shot_json_server("200 OK", resp_json);
+
+        let limits = RemoteLimits {
+            max_tokens: 256,
+            timeout: Duration::from_secs(5),
+            max_history_messages: 7,
+        };
+        let backend = ClaudeBackend::new(
+            mock_url,
+            "sk-ant-chave-teste-h6".to_string(),
+            "claude-sonnet-4-0".to_string(),
+            limits,
+        )
+        .unwrap();
+
+        let messages = vec![
+            Message::new(Role::System, "Sistema TayoX."),
+            Message::new(Role::User, "Turno antigo fora da janela"),
+            Message::new(Role::Assistant, "Assistant órfão após recorte"),
+            Message::new(Role::User, "Pergunta A"),
+            Message::new(Role::User, "Complemento B"),
+            Message::new(Role::Assistant, "   "),
+            Message::new(Role::Assistant, "Resp C"),
+            Message::new(Role::Assistant, "Resp D"),
+            Message::new(Role::User, "Pergunta final"),
+        ];
+
+        let out = backend
+            .generate(
+                BackendRequest {
+                    model: "",
+                    messages: &messages,
+                    tools: &[],
+                    user_prompt: "",
+                    timeout_override: None,
+                },
+                None,
+            )
+            .expect("chamada Claude mockada deve suceder");
+        assert_eq!(
+            out,
+            BackendResponse::Text("Ok, histórico normalizado.".to_string())
+        );
+
+        let raw_http = handle.join().unwrap();
+        let body = raw_http
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b)
+            .unwrap_or(&raw_http);
+        let payload: serde_json::Value =
+            serde_json::from_str(body).expect("corpo HTTP deve ser JSON válido");
+        let sent_msgs = payload["messages"]
+            .as_array()
+            .expect("messages deve ser array");
+
+        assert_eq!(payload["system"], "Sistema TayoX.");
+        assert_eq!(
+            sent_msgs.len(),
+            3,
+            "esperava 3 mensagens alternadas após descartar assistant inicial e mesclar consecutivas; recebido: {:?}",
+            sent_msgs
+        );
+        assert_eq!(sent_msgs[0]["role"], "user");
+        assert_eq!(sent_msgs[0]["content"], "Pergunta A\n\nComplemento B");
+        assert_eq!(sent_msgs[1]["role"], "assistant");
+        assert_eq!(sent_msgs[1]["content"], "Resp C\n\nResp D");
+        assert_eq!(sent_msgs[2]["role"], "user");
+        assert_eq!(sent_msgs[2]["content"], "Pergunta final");
+
+        // Casos de borda diretos em `normalize_anthropic_messages`: só system/assistant e trailing assistant
+        let (sys_only, empty_msgs) = normalize_anthropic_messages(&[
+            Message::new(Role::System, "Regras."),
+            Message::new(Role::Assistant, "Órfão"),
+            Message::new(Role::User, "   "),
+        ]);
+        assert_eq!(sys_only, vec!["Regras."]);
+        assert!(empty_msgs.is_empty());
+
+        let (_, trimmed_tail) = normalize_anthropic_messages(&[
+            Message::new(Role::User, "Pergunta"),
+            Message::new(Role::Assistant, "Resposta sem próximo turno user"),
+            Message::new(Role::User, "   "),
+        ]);
+        assert_eq!(trimmed_tail.len(), 1);
+        assert_eq!(trimmed_tail[0].role, "user");
+        assert_eq!(trimmed_tail[0].content, "Pergunta");
     }
 }

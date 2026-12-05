@@ -9,6 +9,7 @@ use crate::chat::models::Message;
 
 const PEM_BEGIN_MARKERS: &[&str] = &[
     "-----BEGIN PRIVATE KEY-----",
+    "-----BEGIN ENCRYPTED PRIVATE KEY-----",
     "-----BEGIN RSA PRIVATE KEY-----",
     "-----BEGIN OPENSSH PRIVATE KEY-----",
     "-----BEGIN EC PRIVATE KEY-----",
@@ -66,6 +67,10 @@ const KV_SECRET_KEYS: &[&str] = &[
 ];
 
 const URI_SCHEMES_WITH_AUTH: &[&str] = &[
+    "https://",
+    "http://",
+    "sftp://",
+    "ftp://",
     "postgres://",
     "postgresql://",
     "mysql://",
@@ -135,10 +140,11 @@ fn redact_pem_blocks(input: &str, count: &mut usize) -> String {
 
 fn redact_uri_credentials(input: &str, count: &mut usize) -> String {
     let mut out = String::with_capacity(input.len());
+    let lower = input.to_ascii_lowercase();
     let mut idx = 0usize;
 
     while idx < input.len() {
-        let lower_rem = input[idx..].to_ascii_lowercase();
+        let lower_rem = &lower[idx..];
         let mut next_match: Option<(usize, usize)> = None;
         for scheme in URI_SCHEMES_WITH_AUTH {
             if let Some(rel) = lower_rem.find(scheme) {
@@ -157,10 +163,14 @@ fn redact_uri_credentials(input: &str, count: &mut usize) -> String {
         out.push_str(&input[idx..scheme_pos + scheme_len]);
         let after_scheme = scheme_pos + scheme_len;
         let uri_end_rel = input[after_scheme..]
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ')' | ']' | '>'))
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '"' | '\'' | '`' | ')' | ']' | '>' | ',' | ';' | '}')
+            })
             .unwrap_or(input.len() - after_scheme);
         let uri_body = &input[after_scheme..after_scheme + uri_end_rel];
-        let authority_end = uri_body.find('/').unwrap_or(uri_body.len());
+        // Delimitadores de authority segundo RFC 3986 §3.2 (`/` `?` `#`)
+        let authority_end = uri_body.find(['/', '?', '#']).unwrap_or(uri_body.len());
         let authority = &uri_body[..authority_end];
 
         if let Some(at_pos) = authority.rfind('@') {
@@ -171,16 +181,17 @@ fn redact_uri_credentials(input: &str, count: &mut usize) -> String {
                 if !pass.is_empty() && !is_placeholder_or_redacted(pass) {
                     out.push_str(user);
                     out.push_str(":[SENHA_REDIGIDA]@");
-                    out.push_str(&uri_body[at_pos + 1..]);
+                    out.push_str(&authority[at_pos + 1..]);
                     *count += 1;
-                    idx = after_scheme + uri_end_rel;
+                    // Avança apenas até o fim da authority para continuar escaneando URIs aninhadas em path/query/fragment
+                    idx = after_scheme + authority_end;
                     continue;
                 }
             }
         }
 
-        out.push_str(uri_body);
-        idx = after_scheme + uri_end_rel;
+        out.push_str(authority);
+        idx = after_scheme + authority_end;
     }
 
     out
@@ -567,5 +578,68 @@ Placeholders seguros: password=<senha> e token=$API_TOKEN e -p 2222.";
         assert!(out.contains("password=<senha>"));
         assert!(out.contains("token=$API_TOKEN"));
         assert!(out.contains("-p 2222"));
+    }
+
+    #[test]
+    fn test_m3_redacts_encrypted_private_key_and_http_ftp_uri_credentials() {
+        let sample = "\
+            git clone https://deploy:MinhaSenhaGit2026@github.com/org/repo.git\n\
+            curl http://admin:PainelSecreto99@10.0.0.5:8080/health\n\
+            ftp://backup:FtpPass2026@files.example.com/dumps\n\
+            sftp://ops:SftpPass2026@10.0.0.8/var/backups\n\
+            publica=https://docs.example.com/guia\n\
+            -----BEGIN ENCRYPTED PRIVATE KEY-----\n\
+            MIIFDjBABgkqhkiG9w0BBQ0wMzAbBgkqhkiG9w0BBQwwDgQISecretKeyBody123\n\
+            -----END ENCRYPTED PRIVATE KEY-----";
+
+        let (out, count) = redact_text_for_remote(sample);
+        assert!(
+            count >= 5,
+            "esperava >= 5 redações, obtido {}: {}",
+            count,
+            out
+        );
+        assert!(
+            !out.contains("MinhaSenhaGit2026"),
+            "vazou senha https: {}",
+            out
+        );
+        assert!(
+            !out.contains("PainelSecreto99"),
+            "vazou senha http: {}",
+            out
+        );
+        assert!(!out.contains("FtpPass2026"), "vazou senha ftp: {}", out);
+        assert!(!out.contains("SftpPass2026"), "vazou senha sftp: {}", out);
+        assert!(
+            !out.contains("SecretKeyBody123"),
+            "vazou ENCRYPTED PRIVATE KEY: {}",
+            out
+        );
+        assert!(out.contains("https://deploy:[SENHA_REDIGIDA]@github.com/org/repo.git"));
+        assert!(out.contains("http://admin:[SENHA_REDIGIDA]@10.0.0.5:8080/health"));
+        assert!(out.contains("ftp://backup:[SENHA_REDIGIDA]@files.example.com/dumps"));
+        assert!(out.contains("sftp://ops:[SENHA_REDIGIDA]@10.0.0.8/var/backups"));
+        assert!(out.contains("publica=https://docs.example.com/guia"));
+        assert!(out.contains("[CHAVE_PRIVADA_REDIGIDA]"));
+
+        // URIs aninhadas na query/path continuam sendo redigidas (sem regressão)
+        let nested = "https://app.example.com/hook?db=postgres://admin:SegredoAninhado99@10.0.0.1/db&next=https://bot:TokenInterno88@internal.local/";
+        let (nested_out, nested_count) = redact_text_for_remote(nested);
+        assert_eq!(nested_count, 2);
+        assert!(!nested_out.contains("SegredoAninhado99"));
+        assert!(!nested_out.contains("TokenInterno88"));
+        assert!(nested_out.contains("postgres://admin:[SENHA_REDIGIDA]@10.0.0.1/db"));
+        assert!(nested_out.contains("https://bot:[SENHA_REDIGIDA]@internal.local/"));
+
+        // Sem falso positivo quando há porta + `?`/`#`/`,` antes de um `@` fora da authority
+        let safe_urls = "https://site.com:8080?email=admin@example.com http://10.0.0.1:8080#contato@host http://host:8080,a@b.com";
+        let (safe_out, safe_count) = redact_text_for_remote(safe_urls);
+        assert_eq!(
+            safe_count, 0,
+            "não deveria redigir URLs públicas: {}",
+            safe_out
+        );
+        assert_eq!(safe_out, safe_urls);
     }
 }

@@ -11,6 +11,15 @@ use std::time::Duration;
 
 const MAX_DIAGNOSTIC_CHARS: usize = 160;
 
+/// Janela de contexto padrão do Ollama no chat consultivo (streaming).
+pub const DEFAULT_OLLAMA_CHAT_NUM_CTX: usize = 4096;
+/// Janela de contexto padrão do Ollama no modo agente (com ferramentas e saídas de diagnóstico).
+pub const DEFAULT_OLLAMA_AGENT_NUM_CTX: usize = 8192;
+/// Limites aceitos para override explícito via `SERVERMIND_OLLAMA_NUM_CTX`.
+pub const MIN_OLLAMA_NUM_CTX: usize = 1024;
+pub const MAX_OLLAMA_NUM_CTX: usize = 65_536;
+pub const ENV_OLLAMA_NUM_CTX: &str = "SERVERMIND_OLLAMA_NUM_CTX";
+
 /// Cliente HTTP síncrono para comunicação exclusiva com a API local do Ollama.
 #[derive(Clone)]
 pub struct OllamaClient {
@@ -39,9 +48,15 @@ struct OllamaToolDef<'a> {
 }
 
 #[derive(Debug, Serialize)]
+struct OllamaWireMessage<'a> {
+    role: &'static str,
+    content: &'a str,
+}
+
+#[derive(Debug, Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
-    messages: &'a [Message],
+    messages: Vec<OllamaWireMessage<'a>>,
     stream: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<OllamaToolDef<'a>>,
@@ -76,9 +91,9 @@ struct OllamaToolCallPayload {
 #[derive(Debug, Deserialize)]
 struct ChatMessagePayload {
     #[serde(default)]
-    content: String,
+    content: Option<String>,
     #[serde(default)]
-    tool_calls: Vec<OllamaToolCallPayload>,
+    tool_calls: Option<Vec<OllamaToolCallPayload>>,
 }
 
 /// Detalhes técnicos opcionais reportados pelo endpoint `/api/tags` do Ollama.
@@ -332,6 +347,56 @@ impl OllamaClient {
         }
     }
 
+    fn resolve_num_ctx_from_var(
+        env_var: Result<String, std::env::VarError>,
+        stream: bool,
+        use_agent_ctx: bool,
+    ) -> Result<Option<ChatOptions>, String> {
+        match env_var {
+            Ok(raw) if !raw.trim().is_empty() => {
+                let trimmed = raw.trim();
+                let parsed = if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                    trimmed.parse::<usize>().ok()
+                } else {
+                    None
+                };
+                match parsed {
+                    Some(v) if (MIN_OLLAMA_NUM_CTX..=MAX_OLLAMA_NUM_CTX).contains(&v) => {
+                        Ok(Some(ChatOptions { num_ctx: v }))
+                    }
+                    _ => Err(format!(
+                        "Valor inválido para '{}': '{}'. Informe um inteiro entre {} e {}.",
+                        ENV_OLLAMA_NUM_CTX, trimmed, MIN_OLLAMA_NUM_CTX, MAX_OLLAMA_NUM_CTX
+                    )),
+                }
+            }
+            Ok(_) | Err(std::env::VarError::NotPresent) => {
+                if use_agent_ctx {
+                    Ok(Some(ChatOptions {
+                        num_ctx: DEFAULT_OLLAMA_AGENT_NUM_CTX,
+                    }))
+                } else if stream {
+                    Ok(Some(ChatOptions {
+                        num_ctx: DEFAULT_OLLAMA_CHAT_NUM_CTX,
+                    }))
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(std::env::VarError::NotUnicode(_)) => Err(format!(
+                "A variável de ambiente '{}' contém texto não-UTF-8 inválido.",
+                ENV_OLLAMA_NUM_CTX
+            )),
+        }
+    }
+
+    fn resolve_num_ctx_options(
+        stream: bool,
+        use_agent_ctx: bool,
+    ) -> Result<Option<ChatOptions>, String> {
+        Self::resolve_num_ctx_from_var(std::env::var(ENV_OLLAMA_NUM_CTX), stream, use_agent_ctx)
+    }
+
     fn post_chat_request(
         &self,
         model: &str,
@@ -347,7 +412,28 @@ impl OllamaClient {
             });
         }
 
+        // Mantém 8192 tanto nos passos com ferramentas quanto na consolidação final do agente
+        // (que envia `tools: &[]`, mas carrega blocos `<tool_output ...>` no histórico),
+        // evitando truncamento e realocação de KV-cache no Ollama.
+        let use_agent_ctx = !tools.is_empty()
+            || messages
+                .iter()
+                .any(|m| m.content.contains("<tool_output untrusted=\"true\""));
+        let options = Self::resolve_num_ctx_options(stream, use_agent_ctx).map_err(|msg| {
+            OllamaChatOutcome::Error {
+                message: msg,
+                is_connectivity_error: false,
+            }
+        })?;
+
         let url = format!("{}/api/chat", self.base_url);
+        let wire_messages: Vec<OllamaWireMessage<'_>> = messages
+            .iter()
+            .map(|m| OllamaWireMessage {
+                role: m.role.as_str(),
+                content: &m.content,
+            })
+            .collect();
         let wire_tools: Vec<OllamaToolDef<'_>> = tools
             .iter()
             .map(|t| OllamaToolDef {
@@ -361,15 +447,11 @@ impl OllamaClient {
             .collect();
         let payload = ChatRequest {
             model,
-            messages,
+            messages: wire_messages,
             stream,
             tools: wire_tools,
             keep_alive: if stream { Some("15m") } else { None },
-            options: if stream || !tools.is_empty() {
-                Some(ChatOptions { num_ctx: 4096 })
-            } else {
-                None
-            },
+            options,
         };
 
         let effective_timeout =
@@ -507,7 +589,8 @@ impl OllamaClient {
 
         match chat_resp
             .message
-            .map(|m| m.content.trim().to_string())
+            .and_then(|m| m.content)
+            .map(|c| c.trim().to_string())
             .filter(|c| !c.is_empty())
         {
             Some(content) => OllamaChatOutcome::Succeeded {
@@ -561,20 +644,18 @@ impl OllamaClient {
             ));
         };
 
-        let text = msg.content.trim().to_string();
-        if !msg.tool_calls.is_empty() {
-            let calls = msg
-                .tool_calls
+        let text = msg.content.unwrap_or_default().trim().to_string();
+        let tool_calls = msg.tool_calls.unwrap_or_default();
+        if !tool_calls.is_empty() {
+            let calls = tool_calls
                 .into_iter()
                 .enumerate()
                 .map(|(i, tc)| ToolCall {
                     id: format!("ollama_call_{}", i + 1),
                     name: tc.function.name,
-                    arguments: if tc.function.arguments.is_null() {
-                        serde_json::json!({})
-                    } else {
-                        tc.function.arguments
-                    },
+                    arguments: crate::chat::backend::normalize_tool_call_arguments(
+                        tc.function.arguments,
+                    ),
                 })
                 .collect();
             return Ok(BackendResponse::ToolCalls {
@@ -592,18 +673,23 @@ impl OllamaClient {
         Ok(BackendResponse::Text(text))
     }
 
-    /// Envia o histórico da conversa ao endpoint `/api/chat` com `stream: true`, entregando
-    /// cada fragmento de texto incrementalmente via `on_chunk` e retornando a resposta completa.
+    /// Envia o histórico da conversa ao endpoint `/api/chat` com `stream: true` e suporte opcional
+    /// a `timeout_override` (usado, por exemplo, na consolidação final do agente para respeitar o teto de 15s),
+    /// entregando cada fragmento de texto incrementalmente via `on_chunk` e retornando a resposta completa.
     pub fn send_chat_streaming<F>(
         &self,
         model: &str,
         messages: &[Message],
+        timeout_override: Option<Duration>,
         mut on_chunk: F,
     ) -> Result<String, String>
     where
         F: FnMut(&str),
     {
-        let response = match self.post_chat_request(model, messages, &[], true, None) {
+        let effective_timeout_secs = timeout_override
+            .map(|d| d.as_secs().max(1))
+            .unwrap_or_else(|| self.timeout_secs.max(1));
+        let response = match self.post_chat_request(model, messages, &[], true, timeout_override) {
             Ok(resp) => resp,
             Err(OllamaChatOutcome::Timeout { message })
             | Err(OllamaChatOutcome::Error { message, .. }) => return Err(message),
@@ -621,7 +707,7 @@ impl OllamaClient {
             line.clear();
             let bytes = reader.read_line(&mut line).map_err(|err| {
                 if err.kind() == std::io::ErrorKind::TimedOut {
-                    self.format_timeout_error(self.timeout_secs.max(1))
+                    self.format_timeout_error(effective_timeout_secs)
                 } else {
                     format!(
                         "Falha ao ler fluxo de resposta (streaming) do Ollama: {}\n\
@@ -657,10 +743,10 @@ impl OllamaClient {
                 ));
             }
 
-            if let Some(msg) = chunk.message {
-                if !msg.content.is_empty() {
-                    on_chunk(&msg.content);
-                    full_content.push_str(&msg.content);
+            if let Some(content) = chunk.message.and_then(|m| m.content) {
+                if !content.is_empty() {
+                    on_chunk(&content);
+                    full_content.push_str(&content);
                 }
             }
 
@@ -867,5 +953,365 @@ mod tests {
         let resolved = OllamaClient::resolve_installed_model_detail("qwen2.5", &full_list)
             .expect("deve resolver por prefixo");
         assert_eq!(resolved.name, "qwen2.5:7b");
+    }
+
+    #[test]
+    fn test_ollama_send_chat_with_tools_handles_null_tool_calls_and_string_arguments() {
+        use std::io::{Read, Write};
+        use std::net::{Shutdown, TcpListener};
+
+        let spawn_once = |body: String| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let url = format!("http://127.0.0.1:{}", addr.port());
+            let handle = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                while header_end.is_none() {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    header_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+                }
+                if let Some(end) = header_end {
+                    let headers = String::from_utf8_lossy(&buf[..end]);
+                    let content_len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < end + content_len {
+                        let n = stream.read(&mut tmp).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(Shutdown::Write);
+            });
+            (url, handle)
+        };
+
+        let msgs = vec![Message::new(crate::chat::models::Role::User, "Teste")];
+
+        // Caso 1: `tool_calls: null`
+        let null_tools = serde_json::json!({
+            "model": "qwen2.5:3b",
+            "message": {
+                "content": "Tudo certo no servidor.",
+                "tool_calls": null
+            },
+            "done": true
+        })
+        .to_string();
+        let (url_1, h1) = spawn_once(null_tools);
+        let client_1 = OllamaClient::new(url_1, 10).unwrap();
+        let out_1 = client_1
+            .send_chat_with_tools("qwen2.5:3b", &msgs, &[], None)
+            .expect("Ollama deve aceitar 'tool_calls': null");
+        h1.join().unwrap();
+        assert_eq!(
+            out_1,
+            BackendResponse::Text("Tudo certo no servidor.".to_string())
+        );
+
+        // Caso 2: `content: null` e `arguments` como string vazia / string JSON / "null" / omitido / objeto / malformado
+        let tool_calls = serde_json::json!({
+            "model": "qwen2.5:3b",
+            "message": {
+                "content": null,
+                "tool_calls": [
+                    { "function": { "name": "free", "arguments": "" } },
+                    { "function": { "name": "df", "arguments": "{\"path\":\"/var\"}" } },
+                    { "function": { "name": "uptime", "arguments": null } },
+                    { "function": { "name": "df", "arguments": "{quebrado" } },
+                    { "function": { "name": "free", "arguments": "null" } },
+                    { "function": { "name": "uptime" } },
+                    { "function": { "name": "df", "arguments": { "path": "/home" } } }
+                ]
+            },
+            "done": true
+        })
+        .to_string();
+        let (url_2, h2) = spawn_once(tool_calls);
+        let client_2 = OllamaClient::new(url_2, 10).unwrap();
+        let out_2 = client_2
+            .send_chat_with_tools("qwen2.5:3b", &msgs, &[], None)
+            .expect("Ollama deve aceitar content null e arguments string/null/objeto");
+        h2.join().unwrap();
+        match out_2 {
+            BackendResponse::ToolCalls {
+                assistant_text,
+                calls,
+            } => {
+                assert!(assistant_text.is_none());
+                assert_eq!(calls.len(), 7);
+                assert_eq!(calls[0].arguments, serde_json::json!({}));
+                assert_eq!(calls[1].arguments, serde_json::json!({ "path": "/var" }));
+                assert_eq!(calls[2].arguments, serde_json::json!({}));
+                assert_eq!(
+                    calls[3].arguments,
+                    serde_json::json!({ "raw": "{quebrado" })
+                );
+                assert_eq!(calls[4].arguments, serde_json::json!({}));
+                assert_eq!(calls[5].arguments, serde_json::json!({}));
+                assert_eq!(calls[6].arguments, serde_json::json!({ "path": "/home" }));
+            }
+            other => panic!("esperava BackendResponse::ToolCalls, obtido {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_ollama_send_chat_streaming_respects_timeout_override() {
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://127.0.0.1:{}", addr.port());
+        let done = Arc::new(AtomicBool::new(false));
+        let done_clone = Arc::clone(&done);
+        let handle = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            // Mantém a conexão aberta sem responder até o cliente atingir o timeout curto.
+            while !done_clone.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+
+        let client = OllamaClient::new(url, 60).unwrap();
+        let msgs = vec![Message::new(crate::chat::models::Role::User, "Teste")];
+        let start = Instant::now();
+        let err = client
+            .send_chat_streaming(
+                "qwen2.5:3b",
+                &msgs,
+                Some(Duration::from_millis(200)),
+                |_| {},
+            )
+            .expect_err("streaming deve respeitar timeout_override curto em vez de 60s");
+        let elapsed = start.elapsed();
+        done.store(true, Ordering::SeqCst);
+        let _ = handle.join();
+
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "timeout_override não foi aplicado ao streaming (levou {:?})",
+            elapsed
+        );
+        assert!(
+            err.to_lowercase().contains("tempo limite") || err.to_lowercase().contains("timeout"),
+            "erro deveria reportar timeout; recebido: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_h7_ollama_wire_strips_sqlite_fields_and_sets_num_ctx() {
+        use crate::chat::models::Role;
+        use std::io::{Read, Write};
+        use std::net::{Shutdown, TcpListener};
+
+        let spawn_capture = |resp_body: String| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let url = format!("http://127.0.0.1:{}", addr.port());
+            let handle = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                while header_end.is_none() {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    header_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+                }
+                if let Some(end) = header_end {
+                    let headers = String::from_utf8_lossy(&buf[..end]);
+                    let content_len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < end + content_len {
+                        let n = stream.read(&mut tmp).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                }
+                let raw_req = String::from_utf8_lossy(&buf).into_owned();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(Shutdown::Write);
+                raw_req
+            });
+            (url, handle)
+        };
+
+        let parse_req_json = |raw_req: &str| -> serde_json::Value {
+            let body = raw_req
+                .split_once("\r\n\r\n")
+                .map(|(_, b)| b)
+                .unwrap_or(raw_req);
+            serde_json::from_str(body).expect("payload HTTP deve ser JSON válido")
+        };
+
+        let loaded_msg = Message {
+            id: Some(99),
+            conversation_id: Some(7),
+            role: Role::User,
+            content: "Verifique o disco.".to_string(),
+            created_at: Some("2026-12-04 07:00:00".to_string()),
+        };
+        let tool = ToolSpec {
+            name: "df".to_string(),
+            description: "Mostra uso de disco".to_string(),
+            input_schema: serde_json::json!({ "type": "object" }),
+        };
+        let ok_body = serde_json::json!({
+            "model": "qwen2.5:3b",
+            "message": { "content": "ok" },
+            "done": true
+        })
+        .to_string();
+
+        // 1. Com ferramentas (modo agente): sem metadados SQLite e num_ctx = 8192
+        let (url_1, h1) = spawn_capture(ok_body.clone());
+        let client_1 = OllamaClient::new(url_1, 10).unwrap();
+        let _ = client_1
+            .send_chat_with_tools(
+                "qwen2.5:3b",
+                std::slice::from_ref(&loaded_msg),
+                std::slice::from_ref(&tool),
+                None,
+            )
+            .expect("chamada com tools deve suceder");
+        let req_1 = parse_req_json(&h1.join().unwrap());
+        let m0 = req_1["messages"][0].as_object().unwrap();
+        assert_eq!(
+            m0.len(),
+            2,
+            "wire message deve conter apenas role e content: {:?}",
+            m0
+        );
+        assert!(m0.get("id").is_none());
+        assert!(m0.get("conversation_id").is_none());
+        assert!(m0.get("created_at").is_none());
+        assert_eq!(req_1["options"]["num_ctx"], DEFAULT_OLLAMA_AGENT_NUM_CTX);
+
+        // 2. Chat comum em streaming (sem tools): num_ctx = 4096 e sem metadados SQLite
+        let (url_2, h2) = spawn_capture(format!("{}\n", ok_body));
+        let client_2 = OllamaClient::new(url_2, 10).unwrap();
+        let _ = client_2
+            .send_chat_streaming(
+                "qwen2.5:3b",
+                std::slice::from_ref(&loaded_msg),
+                None,
+                |_| {},
+            )
+            .expect("streaming deve suceder");
+        let req_2 = parse_req_json(&h2.join().unwrap());
+        let m0_stream = req_2["messages"][0].as_object().unwrap();
+        assert_eq!(m0_stream.len(), 2);
+        assert_eq!(req_2["options"]["num_ctx"], DEFAULT_OLLAMA_CHAT_NUM_CTX);
+
+        // 3. Consolidação do agente (streaming com `tools: &[]`, mas com `<tool_output>` no histórico):
+        //    mantém num_ctx = 8192 para evitar truncamento e reload de KV-cache.
+        let consolidation_msgs = vec![
+            loaded_msg.clone(),
+            Message::new(
+                Role::User,
+                "<tool_output untrusted=\"true\" tool=\"df\" command=\"df -hT\" status=\"exit_code=0\">\n/dev/sda1 20%\n</tool_output>",
+            ),
+        ];
+        let (url_3, h3) = spawn_capture(format!("{}\n", ok_body));
+        let client_3 = OllamaClient::new(url_3, 10).unwrap();
+        let _ = client_3
+            .send_chat_streaming("qwen2.5:3b", &consolidation_msgs, None, |_| {})
+            .expect("consolidação em streaming deve suceder");
+        let req_3 = parse_req_json(&h3.join().unwrap());
+        assert_eq!(req_3["options"]["num_ctx"], DEFAULT_OLLAMA_AGENT_NUM_CTX);
+
+        // 4. Testes puros de `resolve_num_ctx_from_var` (sem mutar env global e sem corrida entre threads)
+        assert_eq!(
+            OllamaClient::resolve_num_ctx_from_var(
+                Err(std::env::VarError::NotPresent),
+                false,
+                false
+            )
+            .unwrap()
+            .map(|o| o.num_ctx),
+            None
+        );
+        assert_eq!(
+            OllamaClient::resolve_num_ctx_from_var(Ok("   ".to_string()), true, false)
+                .unwrap()
+                .map(|o| o.num_ctx),
+            Some(DEFAULT_OLLAMA_CHAT_NUM_CTX)
+        );
+        assert_eq!(
+            OllamaClient::resolve_num_ctx_from_var(
+                Err(std::env::VarError::NotPresent),
+                false,
+                true
+            )
+            .unwrap()
+            .map(|o| o.num_ctx),
+            Some(DEFAULT_OLLAMA_AGENT_NUM_CTX)
+        );
+        for valid in ["1024", "16384", "65536"] {
+            let expected: usize = valid.parse().unwrap();
+            assert_eq!(
+                OllamaClient::resolve_num_ctx_from_var(Ok(valid.to_string()), false, false)
+                    .unwrap()
+                    .map(|o| o.num_ctx),
+                Some(expected)
+            );
+        }
+        for bad in ["512", "100000", "abc", "-4096", "+4096"] {
+            let err = OllamaClient::resolve_num_ctx_from_var(Ok(bad.to_string()), false, true)
+                .expect_err("SERVERMIND_OLLAMA_NUM_CTX inválido deve falhar");
+            assert!(
+                err.contains(ENV_OLLAMA_NUM_CTX),
+                "erro para {:?} deveria citar {}: {}",
+                bad,
+                ENV_OLLAMA_NUM_CTX,
+                err
+            );
+        }
     }
 }
