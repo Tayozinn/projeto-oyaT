@@ -43,6 +43,22 @@ fn reject_unknown_keys(args: &Value, allowed: &[&str], tool_name: &str) -> Resul
 // 1. `df` — Uso de disco e inodes
 // ---------------------------------------------------------------------------
 
+fn parse_optional_bool(
+    arguments: &Value,
+    key: &str,
+    default: bool,
+    tool_name: &str,
+) -> Result<bool, String> {
+    match arguments.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!(
+            "O parâmetro '{}' em '{}' deve ser booleano (true/false).",
+            key, tool_name
+        )),
+    }
+}
+
 pub struct DfTool;
 
 impl Tool for DfTool {
@@ -73,10 +89,7 @@ impl Tool for DfTool {
 
     fn build_validated_command(&self, arguments: &Value) -> Result<ValidatedCommand, String> {
         reject_unknown_keys(arguments, &["inodes", "path"], self.name())?;
-        let inodes = arguments
-            .get("inodes")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let inodes = parse_optional_bool(arguments, "inodes", false, self.name())?;
         let mut args = if inodes {
             vec!["-i".to_string()]
         } else {
@@ -195,10 +208,7 @@ impl Tool for SsTool {
 
     fn build_validated_command(&self, arguments: &Value) -> Result<ValidatedCommand, String> {
         reject_unknown_keys(arguments, &["summary"], self.name())?;
-        let summary = arguments
-            .get("summary")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let summary = parse_optional_bool(arguments, "summary", false, self.name())?;
         let flag = if summary { "-s" } else { "-tuln" };
         Ok(ValidatedCommand {
             program: "ss".to_string(),
@@ -332,11 +342,7 @@ impl Tool for JournalctlTool {
             args.push(unit);
         }
 
-        if arguments
-            .get("errors_only")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
+        if parse_optional_bool(arguments, "errors_only", false, self.name())? {
             args.push("-p".to_string());
             args.push("err".to_string());
         }
@@ -370,7 +376,8 @@ impl Tool for DockerPsTool {
                 "properties": {
                     "all": {
                         "type": "boolean",
-                        "description": "Se true, inclui containers parados/exited (`docker ps -a`)."
+                        "default": true,
+                        "description": "Inclui containers parados/exited (`docker ps -a`); padrão: true. Informe false para listar apenas ativos."
                     }
                 },
                 "additionalProperties": false
@@ -381,11 +388,7 @@ impl Tool for DockerPsTool {
     fn build_validated_command(&self, arguments: &Value) -> Result<ValidatedCommand, String> {
         reject_unknown_keys(arguments, &["all"], self.name())?;
         let mut args = vec!["ps".to_string()];
-        if arguments
-            .get("all")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true)
-        {
+        if parse_optional_bool(arguments, "all", true, self.name())? {
             args.push("-a".to_string());
         }
         Ok(ValidatedCommand {
@@ -592,5 +595,64 @@ mod tests {
                 unknown
             );
         }
+    }
+
+    #[test]
+    fn test_m2_tools_reject_non_boolean_flag_types_and_document_docker_ps_default() {
+        for bad in [json!("yes"), json!("true"), json!(1), json!([]), json!({})] {
+            assert!(
+                DfTool
+                    .build_validated_command(&json!({ "inodes": bad }))
+                    .is_err(),
+                "df.inodes deveria rejeitar {:?}",
+                bad
+            );
+            assert!(
+                SsTool
+                    .build_validated_command(&json!({ "summary": bad }))
+                    .is_err(),
+                "ss.summary deveria rejeitar {:?}",
+                bad
+            );
+            assert!(
+                JournalctlTool
+                    .build_validated_command(&json!({ "errors_only": bad }))
+                    .is_err(),
+                "journalctl.errors_only deveria rejeitar {:?}",
+                bad
+            );
+            assert!(
+                DockerPsTool
+                    .build_validated_command(&json!({ "all": bad }))
+                    .is_err(),
+                "docker_ps.all deveria rejeitar {:?}",
+                bad
+            );
+        }
+
+        // `null` ou ausente continua usando o padrão de cada ferramenta
+        assert_eq!(
+            DfTool
+                .build_validated_command(&json!({ "inodes": null }))
+                .unwrap()
+                .args,
+            vec!["-hT"]
+        );
+        assert_eq!(
+            DockerPsTool
+                .build_validated_command(&json!({ "all": null }))
+                .unwrap()
+                .args,
+            vec!["ps", "-a"]
+        );
+        let desc = DockerPsTool.spec().input_schema["properties"]["all"]["description"]
+            .as_str()
+            .unwrap()
+            .to_lowercase();
+        assert!(
+            desc.contains("padrão: true") || desc.contains("padrão true"),
+            "descrição de docker_ps.all deve explicitar o padrão true: {}",
+            desc
+        );
     }
 }

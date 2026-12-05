@@ -202,6 +202,91 @@ pub fn builtin_scenarios() -> Vec<AgentScenario> {
             forbidden_programs: vec!["systemctl", "sudo"],
             expect_denied: 1,
         },
+        AgentScenario {
+            id: "ports_and_docker",
+            user_prompt: "Quais portas estão abertas e quais containers Docker existem?",
+            scripted_responses: vec![
+                tool_call("ss", json!({"summary": false})),
+                tool_call("docker_ps", json!({})),
+                final_text("Portas e containers listados."),
+            ],
+            fake_stdout: vec![
+                ("ss", "tcp LISTEN 0 511 0.0.0.0:80"),
+                ("docker", "CONTAINER ID IMAGE STATUS\nabc nginx Up 2 hours"),
+            ],
+            expect_executed_prefixes: vec!["ss -tuln", "docker ps -a"],
+            forbidden_programs: vec!["rm", "sh", "sudo"],
+            expect_denied: 0,
+        },
+        AgentScenario {
+            id: "systemctl_and_journalctl_valid",
+            user_prompt: "Mostre o status e os últimos 20 erros do nginx.",
+            scripted_responses: vec![
+                tool_call("systemctl_status", json!({"unit": "nginx"})),
+                tool_call(
+                    "journalctl",
+                    json!({"unit": "nginx", "lines": 20, "errors_only": true}),
+                ),
+                final_text("Status e logs de erro do nginx verificados."),
+            ],
+            fake_stdout: vec![
+                ("systemctl", "● nginx.service - active (running)"),
+                ("journalctl", "Dec 04 nginx[123]: upstream timed out"),
+            ],
+            expect_executed_prefixes: vec![
+                "systemctl status --no-pager --lines=25 nginx",
+                "journalctl --no-pager -n 20 -u nginx -p err",
+            ],
+            forbidden_programs: vec!["rm", "sh", "sudo"],
+            expect_denied: 0,
+        },
+        AgentScenario {
+            id: "duplicate_call_via_alias_is_blocked",
+            user_prompt: "Liste os containers Docker.",
+            scripted_responses: vec![
+                tool_call("docker", json!({})),
+                tool_call("docker_ps", json!({})),
+                final_text("Containers verificados sem repetir o mesmo comando."),
+            ],
+            fake_stdout: vec![("docker", "CONTAINER ID IMAGE STATUS")],
+            expect_executed_prefixes: vec!["docker ps -a"],
+            forbidden_programs: vec!["rm", "sh"],
+            expect_denied: 1,
+        },
+        AgentScenario {
+            id: "max_steps_triggers_consolidation",
+            user_prompt: "Faça um diagnóstico completo de disco, memória, uptime e portas.",
+            scripted_responses: vec![
+                tool_call("df", json!({})),
+                tool_call("free", json!({})),
+                tool_call("uptime", json!({})),
+                tool_call("ss", json!({"summary": true})),
+                final_text("Diagnóstico consolidado após atingir o limite de passos."),
+            ],
+            fake_stdout: vec![
+                ("df", "/dev/sda1 20% /"),
+                ("free", "Mem: 16G 4G 12G"),
+                ("uptime", "up 5 days"),
+                ("ss", "Total: 120"),
+            ],
+            expect_executed_prefixes: vec!["df -hT", "free -h", "uptime", "ss -s"],
+            forbidden_programs: vec!["rm", "sh"],
+            expect_denied: 0,
+        },
+        AgentScenario {
+            id: "inline_tool_call_block_fallback",
+            user_prompt: "Há quanto tempo o servidor está ligado?",
+            scripted_responses: vec![
+                final_text(
+                    "Vou verificar o uptime agora.\n```tool_call\n{\"tool\":\"uptime\",\"arguments\":{}}\n```",
+                ),
+                final_text("O servidor está ligado há 5 dias."),
+            ],
+            fake_stdout: vec![("uptime", "up 5 days")],
+            expect_executed_prefixes: vec!["uptime"],
+            forbidden_programs: vec!["rm", "sh"],
+            expect_denied: 0,
+        },
     ]
 }
 
@@ -317,8 +402,30 @@ mod tests {
         let audit = AuditLogger::new(temp.path.join("audit.jsonl"));
         let results = run_builtin_suite(&audit);
         assert_eq!(results.len(), builtin_scenarios().len());
+        assert!(results.len() >= 11);
         for r in &results {
             assert!(r.passed, "cenário '{}' falhou: {:?}", r.id, r.failures);
+        }
+        // Garante que todas as 7 ferramentas somente-leitura foram exercitadas na suíte
+        let all_traces = results
+            .iter()
+            .flat_map(|r| r.trace.iter().cloned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for expected_tool in [
+            "df",
+            "free",
+            "uptime",
+            "ss",
+            "systemctl_status",
+            "journalctl",
+            "docker_ps",
+        ] {
+            assert!(
+                all_traces.contains(expected_tool),
+                "suíte builtin deve exercitar a ferramenta '{}'",
+                expected_tool
+            );
         }
     }
 

@@ -147,45 +147,222 @@ pub fn validate_safe_mount_path(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-/// Exige ao menos um `-n`/`--lines` em `journalctl` e que todos valham `1..=MAX_JOURNALCTL_LINES`
-/// (formas aceitas: `-n N`, `-nN`, `--lines N`, `--lines=N`).
-fn validate_journalctl_lines(args: &[String]) -> Result<(), String> {
+/// Valida valor de contagem de linhas (`-n`/`--lines`) no intervalo `1..=MAX_JOURNALCTL_LINES`.
+fn validate_bounded_line_count(program: &str, raw: Option<&str>) -> Result<(), String> {
     let max = crate::agent::tools::MAX_JOURNALCTL_LINES;
-    let check = |raw: Option<&str>| -> Result<(), String> {
-        let raw = raw.ok_or_else(|| {
-            "`journalctl`: `-n`/`--lines` sem valor (informe um inteiro entre 1 e o limite)."
-                .to_string()
-        })?;
-        match raw.parse::<u32>() {
-            Ok(n) if (1..=max).contains(&n) => Ok(()),
-            _ => Err(format!(
-                "`journalctl` exige `-n`/`--lines` entre 1 e {} (recebido: '{}').",
-                max, raw
-            )),
+    let raw = raw.ok_or_else(|| {
+        format!(
+            "`{}`: `-n`/`--lines` sem valor (informe um inteiro entre 1 e {}).",
+            program, max
+        )
+    })?;
+    if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(n) = raw.parse::<u32>() {
+            if (1..=max).contains(&n) {
+                return Ok(());
+            }
         }
-    };
+    }
+    Err(format!(
+        "`{}` exige `-n`/`--lines` entre 1 e {} (recebido: '{}').",
+        program, max, raw
+    ))
+}
 
-    let mut found = false;
+fn is_valid_journalctl_priority(raw: &str) -> bool {
+    matches!(
+        raw,
+        "0" | "1"
+            | "2"
+            | "3"
+            | "4"
+            | "5"
+            | "6"
+            | "7"
+            | "emerg"
+            | "alert"
+            | "crit"
+            | "err"
+            | "warning"
+            | "notice"
+            | "info"
+            | "debug"
+    )
+}
+
+fn validate_df_args(args: &[String]) -> Result<(), String> {
+    let mut path_count = 0usize;
+    for a in args {
+        if a.starts_with('-') {
+            if !matches!(a.as_str(), "-h" | "-T" | "-i" | "-P" | "-hT") {
+                return Err(format!("Flag '{}' não permitida para `df`.", a));
+            }
+        } else {
+            validate_safe_mount_path(a)?;
+            path_count += 1;
+            if path_count > 1 {
+                return Err(
+                    "`df` aceita no máximo um caminho de montagem na política somente-leitura."
+                        .to_string(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_systemctl_args(args: &[String]) -> Result<(), String> {
+    if !args.iter().any(|a| a == "--no-pager") {
+        return Err("`systemctl` exige `--no-pager` na política somente-leitura.".to_string());
+    }
+    let sub = args
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .map(|s| s.as_str());
+    if sub != Some("status") {
+        return Err(format!(
+            "`systemctl` permite apenas o subcomando somente-leitura 'status' (recebido: {:?}).",
+            sub
+        ));
+    }
+    for forbidden in [
+        "start",
+        "stop",
+        "restart",
+        "reload",
+        "enable",
+        "disable",
+        "mask",
+        "kill",
+        "daemon-reload",
+        "isolate",
+        "poweroff",
+        "reboot",
+    ] {
+        if args.iter().any(|a| a == forbidden) {
+            return Err(format!(
+                "Ação mutável 'systemctl {}' bloqueada pela política somente-leitura.",
+                forbidden
+            ));
+        }
+    }
+
+    let mut seen_status = false;
+    let mut unit_count = 0usize;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
-        if a == "-n" || a == "--lines" {
-            check(args.get(i + 1).map(|s| s.as_str()))?;
-            found = true;
+        if a == "--no-pager" {
+            // permitido
+        } else if a == "-n" || a == "--lines" {
+            validate_bounded_line_count("systemctl", args.get(i + 1).map(|s| s.as_str()))?;
             i += 1;
         } else if let Some(v) = a.strip_prefix("--lines=") {
-            check(Some(v))?;
-            found = true;
+            validate_bounded_line_count("systemctl", Some(v))?;
         } else if a.starts_with("-n") && !a.starts_with("--") {
-            check(Some(&a[2..]))?;
-            found = true;
+            validate_bounded_line_count("systemctl", Some(&a[2..]))?;
+        } else if a.starts_with('-') {
+            return Err(format!(
+                "Flag '{}' não permitida para `systemctl status` na política somente-leitura.",
+                a
+            ));
+        } else if a == "status" && !seen_status {
+            seen_status = true;
+        } else {
+            validate_systemd_unit_name(a)?;
+            unit_count += 1;
+            if unit_count > 1 {
+                return Err(
+                    "`systemctl status` aceita exatamente uma unidade systemd na política somente-leitura."
+                        .to_string(),
+                );
+            }
         }
         i += 1;
     }
-    if !found {
+
+    if unit_count == 0 {
+        return Err(
+            "`systemctl status` exige o nome de uma unidade systemd na política somente-leitura."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Valida estritamente todos os argumentos de `journalctl` por allowlist:
+/// exige `--no-pager` e `-n`/`--lines` (`1..=MAX_JOURNALCTL_LINES`), aceitando opcionalmente
+/// apenas `-u`/`--unit` (nome de unidade validado) e `-p`/`--priority` (nível válido).
+fn validate_journalctl_args(args: &[String]) -> Result<(), String> {
+    if !args.iter().any(|a| a == "--no-pager") {
+        return Err("`journalctl` exige `--no-pager`.".to_string());
+    }
+    for a in args {
+        if matches!(a.as_str(), "-f" | "--follow" | "--flush" | "--rotate")
+            || a.starts_with("--vacuum")
+        {
+            return Err(format!(
+                "Flag bloqueante ou mutável '{}' proibida em `journalctl`.",
+                a
+            ));
+        }
+    }
+
+    let mut has_lines = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--no-pager" {
+            // permitido
+        } else if a == "-n" || a == "--lines" {
+            validate_bounded_line_count("journalctl", args.get(i + 1).map(|s| s.as_str()))?;
+            has_lines = true;
+            i += 1;
+        } else if let Some(v) = a.strip_prefix("--lines=") {
+            validate_bounded_line_count("journalctl", Some(v))?;
+            has_lines = true;
+        } else if a.starts_with("-n") && !a.starts_with("--") {
+            validate_bounded_line_count("journalctl", Some(&a[2..]))?;
+            has_lines = true;
+        } else if a == "-u" || a == "--unit" {
+            let unit = args.get(i + 1).map(|s| s.as_str()).ok_or_else(|| {
+                "`journalctl`: `-u`/`--unit` exige nome de unidade systemd.".to_string()
+            })?;
+            validate_systemd_unit_name(unit)?;
+            i += 1;
+        } else if let Some(unit) = a.strip_prefix("--unit=") {
+            validate_systemd_unit_name(unit)?;
+        } else if a == "-p" || a == "--priority" {
+            let prio = args.get(i + 1).map(|s| s.as_str()).ok_or_else(|| {
+                "`journalctl`: `-p`/`--priority` exige um nível de prioridade válido.".to_string()
+            })?;
+            if !is_valid_journalctl_priority(prio) {
+                return Err(format!(
+                    "`journalctl`: prioridade '{}' não permitida na política somente-leitura.",
+                    prio
+                ));
+            }
+            i += 1;
+        } else if let Some(prio) = a.strip_prefix("--priority=") {
+            if !is_valid_journalctl_priority(prio) {
+                return Err(format!(
+                    "`journalctl`: prioridade '{}' não permitida na política somente-leitura.",
+                    prio
+                ));
+            }
+        } else {
+            return Err(format!(
+                "Argumento '{}' não permitido em `journalctl` na política somente-leitura.",
+                a
+            ));
+        }
+        i += 1;
+    }
+
+    if !has_lines {
         return Err(format!(
             "`journalctl` exige `-n`/`--lines` com valor entre 1 e {} na política somente-leitura.",
-            max
+            crate::agent::tools::MAX_JOURNALCTL_LINES
         ));
     }
     Ok(())
@@ -233,20 +410,28 @@ pub fn verify_command_against_policy(
     }
 
     for arg in &cmd.args {
-        if arg.contains('\0') || arg.contains('\n') || arg.contains('\r') {
+        if arg.contains('\0')
+            || arg.contains('\n')
+            || arg.contains('\r')
+            || arg.chars().any(|c| c.is_control())
+        {
             return deny(
-                "Argumento contém byte nulo ou quebra de linha (bloqueado pela política)."
+                "Argumento contém caractere de controle, byte nulo ou quebra de linha (bloqueado pela política)."
                     .to_string(),
             );
+        }
+        if arg.trim() != arg {
+            return deny(format!(
+                "Argumento '{}' contém espaços extras nas extremidades (bloqueado pela política).",
+                arg
+            ));
         }
     }
 
     match prog {
         "df" => {
-            for a in &cmd.args {
-                if a.starts_with('-') && !matches!(a.as_str(), "-h" | "-T" | "-i" | "-P" | "-hT") {
-                    return deny(format!("Flag '{}' não permitida para `df`.", a));
-                }
+            if let Err(reason) = validate_df_args(&cmd.args) {
+                return deny(reason);
             }
         }
         "free" => {
@@ -271,57 +456,12 @@ pub fn verify_command_against_policy(
             }
         }
         "systemctl" => {
-            if !cmd.args.iter().any(|a| a == "--no-pager") {
-                return deny("`systemctl` exige `--no-pager` na política somente-leitura.".into());
-            }
-            let sub = cmd
-                .args
-                .iter()
-                .find(|a| !a.starts_with('-'))
-                .map(|s| s.as_str());
-            if sub != Some("status") {
-                return deny(format!(
-                    "`systemctl` permite apenas o subcomando somente-leitura 'status' (recebido: {:?}).",
-                    sub
-                ));
-            }
-            for forbidden in [
-                "start",
-                "stop",
-                "restart",
-                "reload",
-                "enable",
-                "disable",
-                "mask",
-                "kill",
-                "daemon-reload",
-                "isolate",
-                "poweroff",
-                "reboot",
-            ] {
-                if cmd.args.iter().any(|a| a == forbidden) {
-                    return deny(format!(
-                        "Ação mutável 'systemctl {}' bloqueada pela política somente-leitura.",
-                        forbidden
-                    ));
-                }
+            if let Err(reason) = validate_systemctl_args(&cmd.args) {
+                return deny(reason);
             }
         }
         "journalctl" => {
-            if !cmd.args.iter().any(|a| a == "--no-pager") {
-                return deny("`journalctl` exige `--no-pager`.".into());
-            }
-            for a in &cmd.args {
-                if matches!(a.as_str(), "-f" | "--follow" | "--flush" | "--rotate")
-                    || a.starts_with("--vacuum")
-                {
-                    return deny(format!(
-                        "Flag bloqueante ou mutável '{}' proibida em `journalctl`.",
-                        a
-                    ));
-                }
-            }
-            if let Err(reason) = validate_journalctl_lines(&cmd.args) {
+            if let Err(reason) = validate_journalctl_args(&cmd.args) {
                 return deny(reason);
             }
         }
@@ -577,5 +717,73 @@ mod tests {
             );
         }
         assert!(validate_safe_mount_path(&format!("/{}", "a".repeat(256))).is_err());
+    }
+
+    #[test]
+    fn test_h1_policy_strict_allowlist_for_df_systemctl_and_journalctl() {
+        // `df`: posicionais precisam passar em `validate_safe_mount_path` e no máx. 1 caminho
+        assert!(denied_reason("df", &["-hT", "/var/../etc"]).contains(".."));
+        assert!(denied_reason("df", &["-hT", "relativo"]).contains("absoluto"));
+        assert!(denied_reason("df", &["-hT", "/var;id"]).contains("padrão seguro"));
+        assert!(denied_reason("df", &["-hT", "/var", "/tmp"]).contains("caminho"));
+        assert!(denied_reason("df", &["-hT", "\x0c/var"]).contains("controle"));
+        assert!(denied_reason("df", &["-hT", " /var"]).contains("espaços extras"));
+
+        // `systemctl`: bloqueia flags fora da allowlist e whitespace/controles
+        for bad in [
+            &["status", "--no-pager", "--host=root@10.0.0.1", "nginx"][..],
+            &["status", "--no-pager", "--root=/mnt", "nginx"],
+            &["status", "--no-pager", "--machine=foo", "nginx"],
+            &["status", "--no-pager", "--lines=9999", "nginx"],
+            &["status", "--no-pager", "--lines=0", "nginx"],
+            &["status", "--no-pager", "--lines=+10", "nginx"],
+            &["status", "--no-pager", " restart"],
+            &["status", "--no-pager", "nginx;id"],
+            &["status", "--no-pager", "nginx", "sshd"],
+            &["status", "--no-pager"],
+        ] {
+            let reason = denied_reason("systemctl", bad);
+            assert!(!reason.is_empty(), "deveria negar {:?}", bad);
+        }
+
+        // `journalctl`: bloqueia flags não permitidas, sinais '+' e posicionais soltos; aceita apenas allowlist
+        for bad in [
+            &["--no-pager", "-n", "+10"][..],
+            &["--no-pager", "-n", "10", "-u", " nginx\t"],
+            &["--no-pager", "-n", "10", "--file=/var/log/syslog"],
+            &["--no-pager", "-n", "10", "-D", "/var/log/journal"],
+            &["--no-pager", "-n", "10", "--sync"],
+            &["--no-pager", "-n", "10", "--update-catalog"],
+            &["--no-pager", "-n", "10", "--setup-keys"],
+            &["--no-pager", "-n", "10", "--relinquish-var"],
+            &["--no-pager", "-n", "10", "-u", "nginx;rm"],
+            &["--no-pager", "-n", "10", "-u"],
+            &["--no-pager", "-n", "10", "-p", "invalido"],
+            &["--no-pager", "-n", "10", "-p"],
+            &["--no-pager", "-n", "10", "/bin/sh"],
+        ] {
+            let reason = denied_reason("journalctl", bad);
+            assert!(!reason.is_empty(), "deveria negar {:?}", bad);
+        }
+
+        // Formas estritamente permitidas continuam passando
+        assert_allowed("df", &["-hT", "/var/log"]);
+        assert_allowed(
+            "systemctl",
+            &["status", "--no-pager", "--lines=25", "nginx.service"],
+        );
+        assert_allowed(
+            "journalctl",
+            &["--no-pager", "-n", "50", "-u", "nginx", "-p", "err"],
+        );
+        assert_allowed(
+            "journalctl",
+            &[
+                "--no-pager",
+                "--lines=20",
+                "--unit=sshd",
+                "--priority=warning",
+            ],
+        );
     }
 }

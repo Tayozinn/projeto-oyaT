@@ -73,6 +73,66 @@ fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+#[cfg(unix)]
+mod process_group {
+    use std::ffi::c_int;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command};
+
+    const SIGKILL: c_int = 9;
+
+    extern "C" {
+        fn kill(pid: c_int, sig: c_int) -> c_int;
+    }
+
+    /// Coloca o subprocesso filho em seu próprio process group (`pgid == pid`),
+    /// garantindo que timeout encerre também eventuais processos netos que herdem pipes.
+    pub(super) fn configure(cmd: &mut Command) {
+        cmd.process_group(0);
+    }
+
+    /// Envia `SIGKILL` ao process group do filho (`-pid`) e depois executa `kill()` + `wait()`.
+    pub(super) fn kill_tree(child: &mut Child) {
+        if let Ok(pid_c) = c_int::try_from(child.id()) {
+            if pid_c > 1 {
+                // SAFETY: `kill(-pid, SIGKILL)` atinge exclusivamente o process group criado
+                // para este filho via `CommandExt::process_group(0)`; `pid_c > 1` evita PID 0/-1.
+                unsafe {
+                    let _ = kill(-pid_c, SIGKILL);
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[cfg(not(unix))]
+mod process_group {
+    use std::process::{Child, Command};
+
+    pub(super) fn configure(_cmd: &mut Command) {}
+
+    pub(super) fn kill_tree(child: &mut Child) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn build_command(cmd: &ValidatedCommand) -> Command {
+    let mut command = Command::new(&cmd.program);
+    command
+        .args(&cmd.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("LC_ALL", "C.UTF-8")
+        .env("PAGER", "")
+        .env("SYSTEMD_PAGER", "");
+    process_group::configure(&mut command);
+    command
+}
+
 impl CommandRunner for RealCommandRunner {
     fn run_validated(
         &self,
@@ -80,14 +140,7 @@ impl CommandRunner for RealCommandRunner {
         timeout: Duration,
     ) -> Result<RawCommandOutput, String> {
         let start = Instant::now();
-        let mut child = Command::new(&cmd.program)
-            .args(&cmd.args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .env("LC_ALL", "C.UTF-8")
-            .env("PAGER", "cat")
-            .env("SYSTEMD_PAGER", "")
+        let mut child = build_command(cmd)
             .spawn()
             .map_err(|e| {
                 format!(
@@ -120,15 +173,13 @@ impl CommandRunner for RealCommandRunner {
                 Ok(None) => {
                     if start.elapsed() >= effective_timeout {
                         timed_out = true;
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        process_group::kill_tree(&mut child);
                         break None;
                     }
                     thread::sleep(Duration::from_millis(15));
                 }
                 Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    process_group::kill_tree(&mut child);
                     return Err(format!(
                         "Erro ao aguardar término de '{}': {}",
                         cmd.program, e
@@ -244,6 +295,51 @@ mod tests {
                 .run_validated(&cmd, Duration::from_secs(5))
                 .unwrap();
             assert!(out.stdout.len() <= MAX_SUBPROCESS_RAW_BYTES);
+        }
+    }
+
+    #[test]
+    fn test_h4_build_command_disables_pager_and_sets_utf8_locale() {
+        let cmd = ValidatedCommand {
+            program: "df".into(),
+            args: vec!["-hT".into()],
+        };
+        let built = build_command(&cmd);
+        let envs: Vec<(String, Option<String>)> = built
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(envs.contains(&("PAGER".to_string(), Some(String::new()))));
+        assert!(envs.contains(&("SYSTEMD_PAGER".to_string(), Some(String::new()))));
+        assert!(envs.contains(&("LC_ALL".to_string(), Some("C.UTF-8".to_string()))));
+    }
+
+    #[test]
+    fn test_h4_real_runner_timeout_kills_descendant_holding_stdout() {
+        // Valida exclusivamente em Linux/Unix que `process_group(0)` + `kill(-pid, SIGKILL)`
+        // encerra processos netos que herdaram stdout, evitando trava indefinida em `join()`.
+        #[cfg(unix)]
+        {
+            let cmd = ValidatedCommand {
+                program: "sh".into(),
+                args: vec!["-c".into(), "sleep 30 & wait".into()],
+            };
+            let start = Instant::now();
+            let out = RealCommandRunner
+                .run_validated(&cmd, Duration::from_millis(200))
+                .unwrap();
+            assert!(out.timed_out);
+            assert_eq!(out.exit_code, None);
+            assert!(
+                start.elapsed() < Duration::from_secs(4),
+                "processo neto segurou stdout após timeout ({:?})",
+                start.elapsed()
+            );
         }
     }
 }

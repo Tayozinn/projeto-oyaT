@@ -1,7 +1,8 @@
 use crate::agent::sanitize::{sanitize_and_truncate_tool_output, MAX_AUDIT_OUTPUT_PREVIEW_CHARS};
 use serde::{Deserialize, Serialize};
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -212,26 +213,47 @@ impl AuditLogger {
         if !self.path.is_file() {
             return Ok(Vec::new());
         }
-        let raw = std::fs::read_to_string(&self.path).map_err(|e| {
+        let file = File::open(&self.path).map_err(|e| {
             format!(
                 "Falha ao ler log de auditoria '{}': {}",
                 self.path.display(),
                 e
             )
         })?;
-        let mut all = Vec::new();
-        for line in raw.lines() {
+        const MAX_INITIAL_DEQUE_CAPACITY: usize = 1024;
+        let keep = limit.max(1);
+        let mut recent: VecDeque<AuditEntry> =
+            VecDeque::with_capacity(keep.min(MAX_INITIAL_DEQUE_CAPACITY));
+        let mut reader = BufReader::new(file);
+        let mut line_buf: Vec<u8> = Vec::new();
+        loop {
+            line_buf.clear();
+            let bytes = reader.read_until(b'\n', &mut line_buf).map_err(|e| {
+                format!(
+                    "Falha ao ler log de auditoria '{}': {}",
+                    self.path.display(),
+                    e
+                )
+            })?;
+            if bytes == 0 {
+                break;
+            }
+            let Ok(line) = std::str::from_utf8(&line_buf) else {
+                // Ignora linha com UTF-8 corrompido (ex.: queda de energia mid-write) sem derrubar a leitura.
+                continue;
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
             if let Ok(entry) = serde_json::from_str::<AuditEntry>(trimmed) {
-                all.push(entry);
+                if recent.len() == keep {
+                    recent.pop_front();
+                }
+                recent.push_back(entry);
             }
         }
-        let keep = limit.max(1);
-        let skip = all.len().saturating_sub(keep);
-        Ok(all.into_iter().skip(skip).collect())
+        Ok(recent.into_iter().collect())
     }
 }
 
@@ -371,5 +393,31 @@ mod tests {
             Ok(()) => assert_eq!(nested.read_recent(1).unwrap().len(), 1),
             Err(e) => assert!(e.contains("auditoria"), "erro sem contexto: {}", e),
         }
+    }
+
+    #[test]
+    fn test_m4_audit_read_recent_streams_large_log_with_bounded_window() {
+        let temp = TempDirGuard::new("audit_stream_window");
+        let log = logger(&temp);
+        for step in 1..=250 {
+            log.log_proposed(step, "df", &json!({ "inodes": false }))
+                .unwrap();
+        }
+        // Injeta bytes UTF-8 inválidos no meio do log: deve ser ignorado sem falhar a leitura
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(log.path())
+            .and_then(|mut f| f.write_all(b"\xff\xfe linha invalida\n"))
+            .unwrap();
+        log.log_proposed(251, "df", &json!({ "inodes": false }))
+            .unwrap();
+
+        let last5 = log.read_recent(5).unwrap();
+        let steps: Vec<usize> = last5.iter().map(|e| e.step).collect();
+        assert_eq!(steps, vec![247, 248, 249, 250, 251]);
+
+        // Limite extremo (`usize::MAX`) não pode causar panic/OOM por pré-alocação
+        let all = log.read_recent(usize::MAX).unwrap();
+        assert_eq!(all.len(), 251);
     }
 }

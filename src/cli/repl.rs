@@ -2,9 +2,7 @@ use super::hw::handle_hw_command;
 use super::quantize::handle_quantize_command;
 use super::train::{run_train_neural_cli, DEFAULT_TRAIN_STEPS};
 use crate::chat::agent::AgentSession;
-use crate::chat::config::{
-    CREATOR_IDENTITY_INSTRUCTION, IMMUTABLE_SAFETY_INSTRUCTIONS, MAX_INSTRUCTIONS_CHARS,
-};
+use crate::chat::config::{CREATOR_IDENTITY_INSTRUCTION, MAX_INSTRUCTIONS_CHARS};
 use crate::chat::models::{OllamaHealth, Role};
 use crate::chat::ollama::OllamaClient;
 use rustyline::error::ReadlineError;
@@ -947,10 +945,12 @@ fn handle_agent_command(
             );
             let _ = writeln!(
                 out,
-                "Limites por pergunta   : {} passos, {}s no total, {}s por ferramenta",
+                "Limites por pergunta   : {} passos (até {} chamadas/passo), {}s no total, {}s por ferramenta, {}s consolidação",
                 limits.max_steps,
+                limits.max_calls_per_step,
                 limits.total_budget.as_secs(),
-                limits.per_tool_timeout.as_secs()
+                limits.per_tool_timeout.as_secs(),
+                limits.consolidation_timeout.as_secs()
             );
             let _ = writeln!(
                 out,
@@ -1335,7 +1335,7 @@ fn handle_instructions_command(
             out,
             "\n[3] Diretrizes de segurança imutáveis (sempre aplicadas):"
         );
-        for line in IMMUTABLE_SAFETY_INSTRUCTIONS.lines() {
+        for line in session.prompt_mode().safety_instructions().lines() {
             let _ = writeln!(out, "  {}", line);
         }
         let _ = writeln!(out, "\nComo alterar ou restaurar:");
@@ -1362,10 +1362,12 @@ fn handle_instructions_command(
                     "Instruções do assistente restauradas para o padrão original e salvas em '{}' e no SQLite.",
                     session.config().config_file_path
                 );
-                let _ = writeln!(
-                    out,
+                let safety_note = if session.is_agent_mode_enabled() {
+                    "As diretrizes de segurança (modo agente somente leitura com política e auditoria) permanecem ativas."
+                } else {
                     "As diretrizes de segurança (modo apenas conversacional) permanecem ativas."
-                );
+                };
+                let _ = writeln!(out, "{}", safety_note);
             }
             Err(e) => {
                 let _ = writeln!(err, "Erro ao restaurar instruções padrão: {}", e);
@@ -1694,9 +1696,16 @@ fn handle_backend_command(
             }
         },
         remote_preset_kind => {
-            let (preset, preset_model) = remote_preset_kind
-                .resolve_openai_preset_and_default_model()
-                .expect("OpenAI-compat preset kind");
+            let Some((preset, preset_model)) =
+                remote_preset_kind.resolve_openai_preset_and_default_model()
+            else {
+                let _ = writeln!(
+                    err,
+                    "[ERRO INTERNO DE BACKEND]\nBackend '{:?}' não possui preset OpenAI-compatível mapeado.",
+                    remote_preset_kind
+                );
+                return;
+            };
             let effective_model_override = opt_arg.or(preset_model);
             match session.use_openai_compat_backend(preset, effective_model_override) {
                 Ok((endpoint, model_name, limits)) => {
@@ -2333,7 +2342,19 @@ como está o disco?\n\
         assert!(stdout_str.contains("Proposed") && stdout_str.contains("Approved"));
         assert!(stdout_str.contains("Executed"));
         assert!(stdout_str.contains("df -hT"));
-        assert!(stdout_str.contains("Eval do agente: 6/6 cenários passaram."));
+        assert!(
+            stdout_str.contains("até 4 chamadas/passo") && stdout_str.contains("15s consolidação")
+        );
+        let expected_eval_summary = format!(
+            "Eval do agente: {n}/{n} cenários passaram.",
+            n = crate::agent::eval::builtin_scenarios().len()
+        );
+        assert!(
+            stdout_str.contains(&expected_eval_summary),
+            "esperava '{}', obtido: {}",
+            expected_eval_summary,
+            stdout_str
+        );
         assert!(stdout_str.contains("Agente somente-leitura DESLIGADO"));
         assert!(stderr_str.contains("Uso correto: :agent audit [n]"));
         assert!(stderr_str.contains("Subcomando desconhecido: ':agent foo'"));

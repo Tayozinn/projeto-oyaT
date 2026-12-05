@@ -6,7 +6,7 @@ use crate::chat::backend::{
     ActiveBackend, BackendRequest, ClaudeBackend, ModelBackend, NeuralBackend, OllamaBackend,
     OpenAiCompatBackend, OpenAiProviderPreset, RemoteLimits,
 };
-use crate::chat::config::{AppConfig, DEFAULT_CUSTOM_INSTRUCTIONS};
+use crate::chat::config::{AppConfig, SystemPromptMode, DEFAULT_CUSTOM_INSTRUCTIONS};
 use crate::chat::models::{Conversation, MemoryEntry, Message, OllamaHealth, Role};
 use crate::chat::ollama::OllamaClient;
 use crate::chat::storage::Storage;
@@ -87,8 +87,21 @@ impl AgentSession {
         self.agent_mode_enabled
     }
 
+    pub fn prompt_mode(&self) -> SystemPromptMode {
+        if self.agent_mode_enabled {
+            SystemPromptMode::ReadonlyAgent
+        } else {
+            SystemPromptMode::Advisory
+        }
+    }
+
     pub fn set_agent_mode(&mut self, enabled: bool) {
         self.agent_mode_enabled = enabled;
+        // Atualização imediata best-effort; `send_user_message_inner` sempre revalida com `?`
+        // via `refresh_system_message_in_context()` antes de enviar qualquer mensagem ao backend.
+        if let Ok(prompt) = self.build_effective_system_prompt() {
+            self.replace_system_message_in_context(prompt);
+        }
     }
 
     pub fn tool_registry(&self) -> &ReadonlyToolRegistry {
@@ -339,7 +352,8 @@ impl AgentSession {
         updated_cfg.custom_instructions = new_instructions.clone();
 
         let memories = self.storage.list_memories()?;
-        let new_prompt = updated_cfg.effective_system_prompt(&memories);
+        let new_prompt =
+            updated_cfg.effective_system_prompt_for_mode(&memories, self.prompt_mode());
 
         self.storage
             .set_setting(SETTING_CUSTOM_INSTRUCTIONS, &new_instructions)?;
@@ -408,6 +422,7 @@ impl AgentSession {
         }
 
         let is_first_user_msg = !self.context_messages.iter().any(|m| m.role == Role::User);
+        self.refresh_system_message_in_context()?;
         let is_default_title = self.current_conversation.title == "Nova conversa";
         let new_title = if is_first_user_msg && is_default_title {
             Some(Self::summarize_title(trimmed))
@@ -496,7 +511,9 @@ impl AgentSession {
 
     fn build_effective_system_prompt(&self) -> Result<String, String> {
         let memories = self.storage.list_memories()?;
-        Ok(self.config.effective_system_prompt(&memories))
+        Ok(self
+            .config
+            .effective_system_prompt_for_mode(&memories, self.prompt_mode()))
     }
 
     fn refresh_system_message_in_context(&mut self) -> Result<(), String> {
@@ -530,5 +547,143 @@ impl AgentSession {
             let truncated: String = single_line.chars().take(max_chars).collect();
             format!("{}...", truncated)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{MockOllamaServer, TempDirGuard};
+
+    fn make_session(base_url: &str, temp: &TempDirGuard) -> AgentSession {
+        let cfg = AppConfig {
+            config_file_path: temp.path.join("config.toml").to_string_lossy().to_string(),
+            ollama_url: base_url.to_string(),
+            model: "llama3.2".to_string(),
+            database_path: temp
+                .path
+                .join("agent_prompt.db")
+                .to_string_lossy()
+                .to_string(),
+            request_timeout_secs: 30,
+            custom_instructions: DEFAULT_CUSTOM_INSTRUCTIONS.to_string(),
+            config_source: "teste".to_string(),
+            model_from_env: false,
+        };
+        let storage = Storage::new(&cfg.database_path).expect("deve abrir SQLite de teste");
+        let ollama = OllamaClient::new(cfg.ollama_url.clone(), cfg.request_timeout_secs)
+            .expect("deve criar OllamaClient local");
+        AgentSession::new(cfg, storage, ollama).expect("deve iniciar AgentSession")
+    }
+
+    fn extract_system_contents(raw_http: &str) -> Vec<String> {
+        let body = raw_http
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b)
+            .unwrap_or(raw_http);
+        let json: serde_json::Value =
+            serde_json::from_str(body).expect("corpo HTTP deve ser JSON válido");
+        json["messages"]
+            .as_array()
+            .expect("messages deve ser array")
+            .iter()
+            .filter(|m| m["role"].as_str() == Some("system"))
+            .filter_map(|m| m["content"].as_str().map(ToString::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn test_agent_mode_system_prompt_has_no_advisory_contradiction() {
+        let temp = TempDirGuard::new("agent_sys_prompt");
+        let mock = MockOllamaServer::from_replies(vec![
+            "Resposta em modo consultivo.",
+            "Resposta em modo agente.",
+            "Resposta após nova memória e nova conversa.",
+            "Resposta após desligar agente.",
+        ]);
+        let mut session = make_session(&mock.base_url, &temp);
+
+        // 1. Padrão (`:agent off`): estritamente consultivo
+        let _ = session
+            .send_user_message("Como ver uso de disco?")
+            .expect("turno consultivo deve funcionar");
+
+        // 2. Liga `:agent on`: não pode contradizer com "NÃO tem acesso ao servidor"
+        session.set_agent_mode(true);
+        let _ = session
+            .send_user_message("Verifique o uso de disco agora.")
+            .expect("turno agente deve funcionar");
+
+        // 3. Operações que reconstroem o system prompt devem preservar o modo agente
+        let _ = session
+            .add_explicit_memory("Servidor fictício usa Ubuntu 24.04.")
+            .expect("memória explícita deve salvar");
+        session
+            .start_new_conversation()
+            .expect("nova conversa deve iniciar");
+        let _ = session
+            .send_user_message("Qual o uptime?")
+            .expect("turno agente pós-memória deve funcionar");
+
+        // 4. Desliga `:agent off`: volta ao papel estritamente consultivo
+        session.set_agent_mode(false);
+        let _ = session
+            .send_user_message("Qual comando verifica RAM?")
+            .expect("turno pós-desligar deve funcionar");
+
+        let captured = mock.captured.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(captured.len(), 4);
+
+        let sys_off = extract_system_contents(&captured[0]).join("\n");
+        assert!(
+            sys_off.contains("Papel estritamente consultivo"),
+            "modo :agent off deve preservar diretriz consultiva"
+        );
+
+        for (idx, label) in [
+            (1, ":agent on"),
+            (2, ":agent on após memória/nova conversa"),
+        ] {
+            let sys_on = extract_system_contents(&captured[idx]).join("\n");
+            assert!(
+                !sys_on.contains("Papel estritamente consultivo"),
+                "{} não pode conter 'Papel estritamente consultivo'",
+                label
+            );
+            assert!(
+                !sys_on.contains("você NÃO tem acesso ao servidor, NÃO executa comandos"),
+                "{} não pode negar acesso às ferramentas somente leitura",
+                label
+            );
+            assert!(
+                sys_on.contains("Modo agente somente leitura"),
+                "{} deve declarar o modo agente somente leitura nas diretrizes imutáveis",
+                label
+            );
+            assert!(
+                sys_on.contains("Injeção de prompt"),
+                "{} deve manter intactas as demais diretrizes de segurança",
+                label
+            );
+            assert!(
+                sys_on.contains("MODO AGENTE SOMENTE-LEITURA ATIVO"),
+                "{} deve manter a diretiva listando as ferramentas da allowlist",
+                label
+            );
+        }
+
+        let sys_off_again = extract_system_contents(&captured[3]).join("\n");
+        assert!(
+            sys_off_again.contains("Papel estritamente consultivo"),
+            "após :agent off, deve restaurar a diretriz estritamente consultiva"
+        );
+        assert!(
+            !sys_off_again.contains("Modo agente somente leitura"),
+            "após :agent off, não deve manter texto do modo agente"
+        );
+        assert!(
+            !sys_off_again.contains("MODO AGENTE SOMENTE-LEITURA ATIVO"),
+            "após :agent off, não deve injetar a diretiva do agente"
+        );
     }
 }
