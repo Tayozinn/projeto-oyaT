@@ -78,3 +78,53 @@ pub(crate) fn export_quantized_package(
         compression_ratio: src_disk_mb / dst_disk_mb.max(1e-9),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::neural::{
+        save_checkpoint, ServerMindTransformer, TransformerConfig, WeightPrecision,
+    };
+    use crate::test_support::TempDirGuard;
+
+    #[test]
+    fn test_m6_export_quantized_package_validates_inputs_and_exports_smq1() {
+        let temp = TempDirGuard::new("app_quantize");
+        let src = temp.path.join("src_ckpt");
+        let dst = temp.path.join("dst_q8");
+        std::fs::create_dir_all(&src).unwrap();
+
+        // Sem tokenizer.json -> erro claro
+        let err_tok = export_quantized_package(&src, &dst, WeightPrecision::Int8)
+            .err()
+            .expect("deve falhar sem tokenizer.json");
+        assert!(err_tok.contains("Tokenizer"), "{}", err_tok);
+
+        // Com tokenizer.json, mas sem best.bin nem latest.bin -> erro claro
+        std::fs::write(src.join("tokenizer.json"), "{}").unwrap();
+        let err_ckpt = export_quantized_package(&src, &dst, WeightPrecision::Int8)
+            .err()
+            .expect("deve falhar sem checkpoint FP32");
+        assert!(err_ckpt.contains("best.bin"), "{}", err_ckpt);
+
+        // Com checkpoint FP32 mínimo -> exporta quantized.smq e copia tokenizer.json
+        let cfg = TransformerConfig {
+            vocab_size: 64,
+            max_seq_len: 16,
+            d_model: 32,
+            n_heads: 2,
+            n_layers: 1,
+            d_ff: 64,
+        };
+        let model = ServerMindTransformer::new_random(cfg, 42).unwrap();
+        save_checkpoint(&src.join("best.bin"), &model, None, 10, 2.5).unwrap();
+
+        let stats = export_quantized_package(&src, &dst, WeightPrecision::Int8)
+            .expect("exportação quantizada int8 deve suceder");
+        assert_eq!(stats.precision, WeightPrecision::Int8);
+        assert!(dst.join("tokenizer.json").is_file());
+        assert!(dst.join("quantized.smq").is_file());
+        assert!(stats.dst_ram_mb < stats.src_ram_mb);
+        assert!(stats.compression_ratio > 1.0);
+    }
+}

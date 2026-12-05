@@ -55,7 +55,7 @@ pub fn dispatch_cli_result_with_io<W1: Write, W2: Write>(
             Ok(true)
         }
         "hw" => {
-            cli::run_hw_cli(out)?;
+            cli::run_hw_cli_args(&args[2..], out)?;
             Ok(true)
         }
         "--help" | "-h" => {
@@ -1969,5 +1969,38 @@ mod tests {
             "A17: `:exp approve 1` deveria revisar e aprovar a experiência #1! stderr={}",
             String::from_utf8_lossy(&exp_err)
         );
+    }
+
+    #[test]
+    fn test_m5_hw_subcommand_supports_help_and_rejects_unknown_flags() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let help_args = vec![
+            "servermind-ai".to_string(),
+            "hw".to_string(),
+            "--help".to_string(),
+        ];
+        let handled =
+            crate::dispatch_cli_result_with_io(&help_args, false, None, &mut out, &mut err)
+                .expect("hw --help deve retornar Ok(true)");
+        assert!(handled);
+        let help_txt = String::from_utf8_lossy(&out);
+        assert!(
+            help_txt.contains("servermind-ai hw") && !help_txt.contains("Benchmark CPU"),
+            "hw --help deve exibir ajuda sem rodar o benchmark: {}",
+            help_txt
+        );
+
+        let mut out2 = Vec::new();
+        let mut err2 = Vec::new();
+        let bad_args = vec![
+            "servermind-ai".to_string(),
+            "hw".to_string(),
+            "--flag-invalida".to_string(),
+        ];
+        let res = crate::dispatch_cli_result_with_io(&bad_args, false, None, &mut out2, &mut err2);
+        let cli_err = res.expect_err("hw com flag desconhecida deve retornar CliError::Usage");
+        assert_eq!(cli_err.exit_code_u8(), 2);
+        assert!(cli_err.to_string().contains("--flag-invalida"));
     }
 }

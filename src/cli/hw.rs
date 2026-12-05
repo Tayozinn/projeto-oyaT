@@ -1,8 +1,36 @@
-use crate::cli::error::CliResult;
+use crate::cli::error::{CliError, CliResult};
 use std::io::Write;
 
 pub(super) fn handle_hw_command(out: &mut dyn Write) {
     let _ = run_hw_cli(out);
+}
+
+pub fn print_hw_usage(out: &mut dyn Write) {
+    let _ = writeln!(out, "SERVERMIND AI — Inspeção de Hardware (`hw`)\n");
+    let _ = writeln!(out, "Uso:");
+    let _ = writeln!(
+        out,
+        "  servermind-ai hw          Exibe CPU, RAM, GPU (Vulkan/ROCm), benchmark e estimativa de memória"
+    );
+    let _ = writeln!(out, "  servermind-ai hw --help   Exibe esta ajuda");
+}
+
+pub fn run_hw_cli_args(args: &[String], out: &mut dyn Write) -> CliResult<()> {
+    match args {
+        [] => run_hw_cli(out),
+        [flag] if flag == "--help" || flag == "-h" => {
+            print_hw_usage(out);
+            Ok(())
+        }
+        [flag, extra, ..] if flag == "--help" || flag == "-h" => Err(CliError::usage(format!(
+            "[ERRO DE USO]\nArgumento inesperado '{}' após `hw {}`.\nPróxima ação: execute `servermind-ai hw` ou `servermind-ai hw --help`.",
+            extra, flag
+        ))),
+        [other, ..] => Err(CliError::usage(format!(
+            "[ERRO DE USO]\nArgumento ou opção desconhecida para `hw`: '{}'.\nPróxima ação: execute `servermind-ai hw` ou `servermind-ai hw --help`.",
+            other
+        ))),
+    }
 }
 
 pub fn run_hw_cli(out: &mut dyn Write) -> CliResult<()> {
@@ -60,4 +88,31 @@ pub fn run_hw_cli(out: &mut dyn Write) -> CliResult<()> {
         mem_10m.fits_8gb_vram_rx7600
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_m6_hw_cli_args_handles_help_and_invalid_arguments() {
+        for flag in ["--help", "-h"] {
+            let mut out = Vec::new();
+            run_hw_cli_args(&[flag.to_string()], &mut out).expect("hw --help/-h deve retornar Ok");
+            let text = String::from_utf8_lossy(&out);
+            assert!(text.contains("servermind-ai hw"));
+            assert!(!text.contains("Benchmark CPU"));
+        }
+
+        let mut out = Vec::new();
+        let err_extra = run_hw_cli_args(&["--help".into(), "extra".into()], &mut out)
+            .expect_err("hw --help extra deve retornar CliError::Usage");
+        assert_eq!(err_extra.exit_code_u8(), 2);
+        assert!(err_extra.to_string().contains("extra"));
+
+        let err_unknown = run_hw_cli_args(&["--invalido".into()], &mut out)
+            .expect_err("hw --invalido deve retornar CliError::Usage");
+        assert_eq!(err_unknown.exit_code_u8(), 2);
+        assert!(err_unknown.to_string().contains("--invalido"));
+    }
 }

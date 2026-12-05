@@ -114,3 +114,79 @@ pub(crate) fn check_no_existing_training_artifacts(out_dir: &Path) -> Result<(),
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TempDirGuard;
+
+    #[test]
+    fn test_m6_load_seed_corpus_parses_single_and_multiturn_and_rejects_invalid() {
+        let temp = TempDirGuard::new("app_corpus");
+        let valid_path = temp.path.join("valid.jsonl");
+        std::fs::write(
+            &valid_path,
+            "\n{\"prompt\":\"Como ver disco?\",\"response\":\"Use df -hT.\"}\n\
+             {\"turns\":[{\"user\":\"Oi\",\"assistant\":\"Olá\"},{\"prompt\":\"RAM?\",\"response\":\"free -h\"}]}\n",
+        )
+        .unwrap();
+
+        let loaded = load_seed_corpus(&valid_path).expect("corpus válido deve carregar");
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded[0].contains("<user> Como ver disco?"));
+        assert!(loaded[0].contains("<assistant> Use df -hT."));
+        assert!(loaded[1].contains("<user> RAM?"));
+        assert!(loaded[1].contains("<assistant> free -h"));
+
+        // JSON inválido reporta número da linha
+        let bad_json = temp.path.join("bad_json.jsonl");
+        std::fs::write(
+            &bad_json,
+            "{\"prompt\":\"ok\",\"response\":\"ok\"}\n{quebrado\n",
+        )
+        .unwrap();
+        let err_json = load_seed_corpus(&bad_json).unwrap_err();
+        assert!(err_json.contains("linha 2"), "{}", err_json);
+
+        // `turns` vazio rejeitado
+        let empty_turns = temp.path.join("empty_turns.jsonl");
+        std::fs::write(&empty_turns, "{\"turns\":[]}\n").unwrap();
+        let err_turns = load_seed_corpus(&empty_turns).unwrap_err();
+        assert!(err_turns.contains("turns"), "{}", err_turns);
+
+        // Turno incompleto rejeitado
+        let bad_turn = temp.path.join("bad_turn.jsonl");
+        std::fs::write(
+            &bad_turn,
+            "{\"turns\":[{\"user\":\"Oi\",\"assistant\":\"   \"}]}\n",
+        )
+        .unwrap();
+        let err_turn = load_seed_corpus(&bad_turn).unwrap_err();
+        assert!(err_turn.contains("Turno #1"), "{}", err_turn);
+
+        // Arquivo só com espaços rejeitado
+        let empty_file = temp.path.join("empty.jsonl");
+        std::fs::write(&empty_file, "   \n\n").unwrap();
+        assert!(load_seed_corpus(&empty_file).is_err());
+    }
+
+    #[test]
+    fn test_m6_check_no_existing_training_artifacts_protects_all_files() {
+        let temp = TempDirGuard::new("app_corpus_artifacts");
+        assert!(check_no_existing_training_artifacts(&temp.path).is_ok());
+
+        for protected in [
+            "best.bin",
+            "latest.bin",
+            "metrics.jsonl",
+            "training_evolution.md",
+            "evolution_log.jsonl",
+        ] {
+            let sub = temp.path.join(protected.replace('.', "_"));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join(protected), b"dados").unwrap();
+            let err = check_no_existing_training_artifacts(&sub).unwrap_err();
+            assert!(err.contains(protected), "{}: {}", protected, err);
+        }
+    }
+}

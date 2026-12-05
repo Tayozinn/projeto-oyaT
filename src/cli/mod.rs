@@ -7,7 +7,7 @@ pub(crate) mod train;
 
 pub use error::{CliError, CliResult};
 pub(crate) use eval::run_eval_cli_result;
-pub(crate) use hw::run_hw_cli;
+pub(crate) use hw::run_hw_cli_args;
 pub(crate) use repl::run_terminal_loop;
 #[cfg(test)]
 pub(crate) use repl::{
